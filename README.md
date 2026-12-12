@@ -1,11 +1,141 @@
-<div align="center">
+# EPUB 结构化工作台（EPUB Editorial Workbench）
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+面向英文/双语名著电子书生产流程的 **EPUB 解析、结构化 JSON 整理、大模型逐章翻译、媒体图床上传、双语校对预览与接口提交** 一体化工作台。
 
-  <h1>Built with AI Studio</h2>
+---
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+## 一、核心功能与 6 步工作流
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+1. **01 导入与元数据（`StepUploadMetadata`）**
+   - 浏览器本地解压 `.epub` 文件，支持**单本上传**与**多本 `.epub` 一次选择/拖拽批量入库**；基于文件 SHA-256 与文件名自动去重（单本重传支持覆盖或加载历史进度，批量导入遇到同名/同内容书籍自动跳过保护已有译文）。
+   - 内置 **EPUB 书库与流程状态机**（`已导入 → 整理中 → 翻译中 → 待传图 → 待提交 → 已完结 / 已完结·有新修改`），支持在书库内多选书籍一键发送至步骤 03 多书并发翻译队列。
+   - 自动缓存 **作者档案库（Author → AuthorIntroduction）**，导入或输入相同作者时自动匹配并填充历史作者介绍。
+   - **名著分类（Category）** 默认留空，由编辑手动维护；支持本地替换或清除封面图（均带二次确认与 15 秒撤销恢复）。
 
-</div>
+2. **02 章节管理（`StepChapterManager`）**
+   - 章节新增、重命名、顺序调整、单删/多选批量删除（所有删除操作均带影响范围确认弹窗与 15 秒底部撤销恢复）。
+   - 段落类型管理（`1 · 文本` / `2 · 图片` / `3 · 音频` / `4 · 视频`）、手工增删段落、本地图片替换。
+   - **EPUB 与 JSON 首尾一致性校验**：实时对比原 EPUB 章节开头/结尾文本与当前拆句结果的纯文本指纹；进入下一步时自动完成拆句与结构化 JSON 同步。
+
+3. **03 大模型翻译（`StepTranslationStudio`）**
+   - 兼容 OpenAI `/v1/chat/completions` 协议，支持配置思考协议（`none` / `enable_thinking` / `reasoning_effort` / `thinking_type`）与连接测试。
+   - 支持 **「当前书籍逐章翻译」** 与 **「多书并发翻译队列」** 双视图：多书模式采用前端异步并发工作池（默认同时翻译 `2` 本，可调 `1~4` 本），支持单书独立中止、单书/批量断点重试、限流及瞬时服务端错误（HTTP `429/502/503/504`）退避自动重试，每译完一个批次即时写入 IndexedDB 断点存盘。
+   - 多书后台并发翻译期间，**可在顶部状态栏实时查看运行中的书籍数量，并自由切换步骤或加载其他 EPUB 继续编辑**（仅需保持当前浏览器标签页不关闭）。
+   - **按输出 Token 预算动态分批**（默认按 `maxOutputTokens × 85%` 估算并打包，尽量整章一次译完）或切换为**按固定句数分批**，严格按章隔离逐批翻译，支持单章重译、随时取消、失败断点续译与跳过失败继续（详见下文「三、EPUB 提取与翻译分批技术细节」）。
+   - 若正在翻译的章节被删除，会自动触发 `AbortController` 中止其网络请求。
+   - 接口配置面板默认收起，支持展开/折叠并缓存上次状态。
+
+4. **04 图片上传（`StepMediaUpload`）**
+   - 汇总封面（可单独配置专用接口，如 `?type=4`）与现存有效章节中的所有图片段落（`Type: 2`）。
+   - 支持批量上传待传图片、失败重试、手动输入线上 URL、本地上传替换单张图片，以及删除图片并同步移除对应 JSON 段落（带二次确认与撤销恢复）。
+   - 接口配置面板支持折叠与状态持久化。
+
+5. **05 预览校对（`StepPreviewReader`）**
+   - 直接读取并实时同步目标 JSON：左侧章节目录支持搜索、重命名、上下移动、新建与删除；右侧支持双语对照 / 仅英文 / 仅中文阅读。
+   - 默认只读阅读模式，点击「进入编辑模式」后可按句修改原文/译文、删除句子、新增句子、增删段落，以及一键将误拆句子 **「合并到上句」**。
+   - 支持切换 **「显示全部」**（默认）与 **「前后各 N 段」**（默认 3 段，可自由调整段数），范围、段数及语言偏好均自动记忆。
+   - 支持一键开启 **「对照原书 EPUB」** 50/50 并排对比视图：直接读取本地保存的原 `.epub` 二进制源文件，解析原版 CSS 样式表、内嵌字体、图片与 SVG 并在隔离 `<iframe>` 中原生渲染，方便核对漏段、漏图或排版差异。
+
+6. **06 提交中心（`StepSubmitCenter`）**
+   - 执行提交前强制校验（全部通过后方可提交）：
+     - 元数据必填与格式：`TitleCN`、`TitleEN`、`Author`、`Description`、`AuthorIntroduction`、`Category`（至少 1 项有效分类）、`Cover`（必须为有效 `http/https` 线上 URL，禁止为空或 `blob:`/`data:`）、`BackgroundColor`（若填写须为有效十六进制色值）。
+     - 章节与内容：`Chapters` 至少 1 章，每章须有名称与段落；文本段落须已拆句且原文非空；全书文本句子必须 **100% 完成翻译**；所有图片/音视频段落 `MediaUrl` 必须为有效 `http/https` 线上 URL；章节首尾一致性校验通过。
+   - 默认自动将 `Category` 数组按 `,` 拼接为字符串后直接发起浏览器直连提交（适配后端 DTO），提交成功后自动归档原 EPUB 与最终 JSON 至本地书库。
+
+---
+
+## 二、技术架构与目录说明
+
+- **前端栈**：React 19 + TypeScript + Vite 8 + Tailwind CSS v4 + Lucide Icons + JSZip
+- **服务端与请求模式（`server.ts` / `apiClients.ts`）**：
+  - Express 开发模式挂载 Vite 中间件，生产模式托管 `dist/` 静态资源，统一监听 `3000` 端口。
+  - 大模型翻译、图片上传与内容提交**全部采用浏览器直接发起请求（直连模式）**，不经过服务端代理转发，无服务端文件大小转发限制。
+- **本地存储分层（`src/utils/storage.ts`）**：
+  - **IndexedDB（`epub_editorial_workbench_v1`）**：持久化当前工作区草稿（`draft`）、媒体文件 Blob（`media`）、EPUB 全生命周期书库（`books`）与已提交归档（`archives`）。
+  - **localStorage**：保存 LLM/上传/提交接口配置、作者档案缓存（`epub_wb_author_profiles`）、预览阅读偏好（`epub_wb_preview_prefs`）、接口配置面板折叠状态（`epub_wb_api_config_collapsed`）与多书并发槽位数（`epub_wb_multi_book_concurrency`）。
+
+```text
+├── server.ts                       # Express 静态托管与 Vite 开发中间件服务
+├── vite.config.ts                  # Vite 构建配置与版本注入 (__APP_VERSION__)
+├── src/
+│   ├── App.tsx                     # 全局工作台状态、6 步流程调度、多书并发调度与撤销恢复
+│   ├── types/epub.ts               # 数据模型、目标 JSON 类型、多书任务与删除/撤销定义
+│   ├── utils/
+│   │   ├── epubParser.ts           # EPUB 解压、OPF/NCX/NAV 解析与 DOM 段落/媒体提取
+│   │   ├── epubRenderer.ts         # 隔离渲染原书 EPUB XHTML/CSS/字体/插图用于并排对比
+│   │   ├── sentenceSplitter.ts     # 文学英文分句引擎（含缩写、省略号、双引号对话保护）
+│   │   ├── jsonTransform.ts        # JSON 投影、Token 分批、首尾校验与阻塞校验
+│   │   ├── apiClients.ts           # 浏览器直连 LLM/图片上传/提交客户端与限流退避重试
+│   │   └── storage.ts              # IndexedDB 持久化与 localStorage 配置/档案缓存
+│   └── components/                 # 01~06 各步骤页面、二次确认弹窗、撤销条与操作日志抽屉
+```
+
+---
+
+## 三、EPUB 提取与翻译分批技术细节
+
+1. **包定位与文件索引（`parseEpubFile`）**
+   - 使用 `JSZip` 读取 `.epub` 压缩包，优先解析 `META-INF/container.xml` 获取 OPF 路径；若缺失则全局扫描 `.opf` 文件兜底，所有资源查找均支持忽略大小写与相对路径规范化（`../` 逐级解析）。
+2. **元数据与封面识别**
+   - 从 OPF 提取 `title`、`creator`、`description`；**刻意不提取 `dc:subject` 分类标签**，使 `Category` 保持空项供人工录入。
+   - 封面识别按三重优先级：manifest `properties="cover-image"` → `<meta name="cover">` 指向的 manifest 资源 → 路径/ID 中包含 `cover` 的图片资源。
+3. **目录（TOC）与书脊（Spine）映射**
+   - 优先解析 EPUB 3 `nav` 文档，其次回退至 EPUB 2 `.ncx` 的 `navPoint`，建立资源路径到章节标题的映射表；若目录中无对应项，依次尝试章节内 `h1/h2/h3`、HTML `<title>`，最后兜底为 `Chapter N`。
+   - 按 `spine` 中的 `itemref` 顺序逐一解析章节 HTML/XHTML（自动跳过纯 `nav` 目录页，移除 `script/style/noscript`）。
+4. **正文段落与混排媒体提取**
+   - 遇到独立 `<img>`、SVG `<image>`、`<audio>`、`<video>` 时生成对应媒体段落（`Type: 2/3/4`），并将 ZIP 内媒体抽取为 `Blob` 缓存至本地。
+   - 遇到块级标签（`P / H1-H6 / BLOCKQUOTE / LI / PRE / FIGCAPTION`）时，先抽离其中嵌图作为图片段落，再提取文本为文本段落（`Type: 1`）；对于 `DIV / SECTION` 等混合节点，按 `<br>` 与块级子元素边界自动分段，保留行内标签（`SPAN / EM / STRONG / I / B / A / SUP / SUB` 等）的连续文本。
+5. **双引号对话保护与智能分句（`splitParagraphIntoSentences`）**
+   - 跳过小数（如 `3.14`）、常见英文头衔/缩写（`Mr.`, `Dr.`, `U.S.`, `e.g.` 等）与中段省略号（`...`）。
+   - **双引号保护机制**：扫描成对匹配的 `“...”`、`"... "`、`「...」`、`『...』`、`«...»`（单段引号长度 ≤ 600 字符时），保护引号内部多句对话不被强行拆散（例如 `A voice said: “System Police. You will be allowed five seconds.”` 会保持为同一句）；同时当引号闭合后紧接小写归属动词（如 `“Stop!” he shouted.` 或 `“I see.” he muttered.`）时也保持整句不断开。
+   - **一致性基线**：提取同时会生成原 XHTML 可读文本的起止 60 字符去空格指纹，用于后续校验人工调整/删改后正文首尾是否出现意外截断。
+6. **翻译发送字数按 Token 限制分批机制（`buildChapterTranslationBatches`）**
+   - **严格单章隔离**：每章待译句子只在当前章节内部拆批，绝不跨章拼批；支持 **按输出 Token 预算智能打包（默认）** 与 **按固定句子数量分批（默认 50 句/批，范围 1~500）** 两种策略。
+   - **单批预算上限计算**：以配置项 `maxOutputTokens`（默认 `32768`，常用预设 `4096 / 8192 / 16384 / 32768`，下限 `512`）乘以安全输出比例 `outputBudgetPercent`（默认 `85%`，可选 `80% / 85% / 90%`，限制范围 `50%~95%`），得到单批可用输出 Token 预算 `budget = floor(maxOutputTokens × outputBudgetPercent / 100)`，并为 JSON 包装结构预留 `32` 个基础开销 Token。
+   - **单句输出 Token 估算公式（`estimateSentenceOutputTokens`）**：在发送前按每句估算翻译输出消耗：`ceil(英文/数字词数 × 3.0 + 中文字符数 × 2.0 + 纯符号回退词数 × 2.5 + 6)`，以兼容英译中长度膨胀与 JSON 数组引号/逗号开销。
+   - **贪心打包与请求体控制**：顺序累加当前批的估算输出 Token，一旦加上下一句会超过 `budget` 就立即切分新批次（若单句本身超过 `budget` 则单独成批发送，不截断原文）；勾选「请求体附带 `max_tokens`」后，请求体还会显式携带 `max_tokens: maxOutputTokens`。整句（含跨句引号对话）始终作为编号列表的 1 个槽位发送，并要求模型严格按 `1-to-1` 返回对应 `translations` 数组长度。
+
+---
+
+## 四、EPUB 场景覆盖度与已知局限
+
+### 1. 能够稳定覆盖的场景（绝大多数标准英文/双语出版物）
+- **标准 EPUB 2 / EPUB 3 无 DRM 电子书**：主流出版社电子书、Project Gutenberg、Standard Ebooks、Calibre 规范导出的读物。
+- **典型结构排版**：按物理 XHTML 文件分章的书脊结构、常见标题/段落/引用/列表排版、插图位于段落前后或行内的混排布局。
+- **多形态封面与资源路径**：支持 EPUB 2/3 多种封面声明方式、大小写不规范的路径、ZIP 内局部图片与 `http/https` 外部图链。
+- **常见文学文本特征**：缩写、人名首字母、小数、省略号以及双引号内包含多个分句的对话。
+
+### 2. 当前无法覆盖或存在限制的场景
+
+| 场景类别 | 具体表现与技术原因 | 工作台内的应对/处理方式 |
+| :--- | :--- | :--- |
+| **DRM 加密 / 专有格式** | 含 Adobe ADEPT、Apple FairPlay 等 DRM 保护的 EPUB，或未转换的 `.azw`/`.kfx`/`.mobi`：内部正文或资源已被加密，JSZip/DOMParser 无法解密。 | 需先使用合法合规工具转换为无 DRM 的标准 `.epub`。 |
+| **纯图片 / 扫描版 / 固定版式（Fixed-Layout）** | 漫画、绘本、PDF 直接转图封装或强依赖 CSS 绝对定位拼字的页面：无真实连续文本节点或字词顺序错乱，提取后可能只有图片段落或零散短文本。 | 暂不适合自动抽取正文文本，可导出后按需手动补录文本段落。 |
+| **单文件合集 + `#anchor` 锚点分章** | 整本书全部塞在 1 个超大 HTML 中、仅在目录里用 `book.html#ch2` 锚点分章的 EPUB：当前按 `spine` 物理文件分章，会被合并为单一章节。 | 建议先用 Calibre/Sigil 按锚点拆分 HTML，或在步骤 02/05 手工调整。 |
+| **多层级树状目录（卷/部/章）** | 目标提交数据结构 `Chapters[]` 为扁平数组，EPUB 中的「第一卷 / 第一部」父级分组会被展平处理。 | 可在步骤 02 或 05 对章节名称手动添加前缀区分。 |
+| **复杂 `<table>` 表格与数学公式（MathML/SVG 文字）** | `<table>` 未作为独立二维表格保留，`TD/TH` 内容可能被拼合或扁平化；`extractReadableBodyText` 会过滤 `<svg>` 内文本节点，复杂 SVG 内嵌插字或 MathML 公式可能丢失排版。 | 需在步骤 05 预览编辑模式下人工核对并修订对应句段。 |
+| **`data:image/...;base64` 内嵌图与 CSS 背景图** | 仅提取 ZIP 相对路径资源与 `http(s)://` 外链图片；直接写死在 `<img src="data:image/...">` 的 Base64 图片、CSS `background-image` 或 `<picture><source srcset>` 不会被收集进待传图队列。 | 在步骤 06 会被图片校验拦截，需在步骤 04 手动选择本地图片上传替换，或在步骤 05 删除对应段落。 |
+| **正文中穿插的尾注/脚注与旁白卡片** | 若 EPUB 将 `<aside>` 或注释块直接写在正文 `<body>` 流内，会被按普通文本段落提取出来，可能打断叙事连贯性。 | 在步骤 02「章节管理」或步骤 05「预览编辑」中直接删除多余段落（支持二次确认与撤销）。 |
+| **特殊引号与超长独白分句边界** | ① 英文单引号对话 `‘...’` 因与撇号/所有格（`don't` / `boys'`）高度冲突，未对单引号做跨句整段保护；② 跨段落未闭合的双引号或超过 600 字符的超长引号独白仍会按句号切分。 | 可在步骤 05 编辑模式下点击 **「合并到上句」** 一键合并。 |
+| **Token 估算与思考模型输出上限边界** | ① 分批预算基于启发式字词公式估算**输出 Token**（`maxOutputTokens`），并非按各模型 BPE 词表精确计数，也未主动按上下文输入窗口（Context Window）切分超短输入模型；② 若开启了深度思考（Reasoning）且思考过程与最终 JSON 共享 `max_tokens`，思考消耗过多可能导致返回 JSON 被截断。 | 可在步骤 03 下调 `maxOutputTokens` / 输出比例（如 `80%`）、关闭思考参数或切换为「按固定句子数量分批」。 |
+| **浏览器直连与跨域限制** | 大模型、图床上传与内容提交均由浏览器直连目标接口：需目标服务端开启 CORS 跨域响应头；若在 HTTPS 页面访问局域网 HTTP 地址（如 `192.168.x.x`），浏览器会拦截混合内容请求。 | 远端接口需配置 `Access-Control-Allow-Origin`；本地模型开启 `OLLAMA_ORIGINS=*` 并优先使用 `127.0.0.1`/`localhost` 或 HTTPS 穿透地址。 |
+| **多书并发后台运行边界** | 多书并发翻译基于浏览器异步 I/O 调度（Promise 并发池 + 独立 `AbortController`）与本地 IndexedDB 存盘；若关闭或强制刷新浏览器标签页，内存中的运行队列会被系统回收（已译完的批次与章节会保留在书库断点中）。 | 运行期间保持页面标签页开启，即可自由切换步骤或编辑其他 EPUB；若遇接口限流可降低并发数（1~2 本），刷新后可点击「断点重试」继续。 |
+
+---
+
+## 五、本地开发与运行
+
+```bash
+# 1. 安装依赖
+npm install
+
+# 2. 启动开发服务（Express + Vite，默认端口 3000）
+npm run dev
+
+# 3. 类型检查
+npm run lint
+
+# 4. 生产构建与启动
+npm run build
+npm start
+```
