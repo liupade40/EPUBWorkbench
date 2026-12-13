@@ -7,6 +7,7 @@ import {
   PipelineStep,
   TargetBookJson,
   TargetChapterJson,
+  TranslationDegradeTier,
   WorkspaceChapter,
 } from '../types/epub';
 
@@ -171,8 +172,113 @@ export function estimateSentenceOutputTokens(text: string): number {
   return Math.ceil(latinWords * 3.0 + cjkChars * 2.0 + fallbackWords * 2.5 + 6);
 }
 
+export const MIN_TRANSLATION_BATCH_SENTENCES = 10;
+
+export interface TranslationTierSpec {
+  tier: TranslationDegradeTier;
+  name: string;
+  shortName: string;
+  scalePercent: number;
+  sentencesPerBatch: number;
+  tokenBudget: number;
+  clampedToMin: boolean;
+}
+
+export function computeTranslationDegradeTiers(
+  config: Pick<
+    LlmConfig,
+    'batchStrategy' | 'maxOutputTokens' | 'outputBudgetPercent' | 'sentencesPerBatch'
+  >
+): [TranslationTierSpec, TranslationTierSpec, TranslationTierSpec] {
+  const baseSentences = Math.max(
+    MIN_TRANSLATION_BATCH_SENTENCES,
+    Math.min(500, Math.round(Number(config.sentencesPerBatch) || 50))
+  );
+  const maxOut = Math.max(512, Number(config.maxOutputTokens) || 32768);
+  const budgetPct = Math.min(95, Math.max(50, Number(config.outputBudgetPercent) || 85));
+  const baseBudget = Math.floor(maxOut * (budgetPct / 100));
+
+  const buildSpec = (
+    tier: TranslationDegradeTier,
+    name: string,
+    shortName: string,
+    scalePercent: number
+  ): TranslationTierSpec => {
+    const rawSentences = Math.floor((baseSentences * scalePercent) / 100);
+    const sentencesPerBatch = Math.max(MIN_TRANSLATION_BATCH_SENTENCES, rawSentences);
+    const clampedToMin = rawSentences < MIN_TRANSLATION_BATCH_SENTENCES;
+    const tokenBudget = Math.max(256, Math.floor((baseBudget * scalePercent) / 100));
+    return {
+      tier,
+      name,
+      shortName,
+      scalePercent,
+      sentencesPerBatch,
+      tokenBudget,
+      clampedToMin,
+    };
+  };
+
+  return [
+    buildSpec(1, '级别 1（标准配置 · 100%）', '级别 1 (100%)', 100),
+    buildSpec(2, '级别 2（降级 -10% · 90%）', '级别 2 (90%)', 90),
+    buildSpec(3, '级别 3（再降 -10% · 80%）', '级别 3 (80%)', 80),
+  ];
+}
+
 /**
- * Splits a single chapter's translatable sentences into API request batches.
+ * Picks the next batch of sentences from remaining chapter slots for a given degradation tier.
+ * Always enforces a minimum floor of 10 sentences (unless remaining slots < 10).
+ */
+export function takeNextTranslationBatch<T extends { text: string }>(
+  remainingSlots: T[],
+  config: Pick<
+    LlmConfig,
+    'batchStrategy' | 'maxOutputTokens' | 'outputBudgetPercent' | 'sentencesPerBatch'
+  >,
+  tier: TranslationDegradeTier = 1,
+  maxSentenceCap?: number
+): T[] {
+  if (remainingSlots.length === 0) return [];
+
+  const tiers = computeTranslationDegradeTiers(config);
+  const spec = tiers[tier - 1] || tiers[0];
+  const minFloor = Math.min(MIN_TRANSLATION_BATCH_SENTENCES, remainingSlots.length);
+
+  if (config.batchStrategy === 'sentence_count') {
+    let limit = spec.sentencesPerBatch;
+    if (typeof maxSentenceCap === 'number' && Number.isFinite(maxSentenceCap)) {
+      limit = Math.min(limit, Math.max(minFloor, Math.floor(maxSentenceCap)));
+    }
+    limit = Math.max(minFloor, limit);
+    return remainingSlots.slice(0, Math.min(limit, remainingSlots.length));
+  }
+
+  const budget = spec.tokenBudget;
+  const baseOverhead = 32;
+  const hardSentenceLimit =
+    typeof maxSentenceCap === 'number' && Number.isFinite(maxSentenceCap)
+      ? Math.max(minFloor, Math.floor(maxSentenceCap))
+      : remainingSlots.length;
+
+  const picked: T[] = [];
+  let currentTokens = baseOverhead;
+
+  for (const item of remainingSlots) {
+    if (picked.length >= hardSentenceLimit) break;
+    const cost = estimateSentenceOutputTokens(item.text);
+    if (picked.length >= minFloor && currentTokens + cost > budget) {
+      break;
+    }
+    picked.push(item);
+    currentTokens += cost;
+  }
+
+  return picked;
+}
+
+/**
+ * Splits a single chapter's translatable sentences into API request batches (Tier 1 preview).
  * Never mixes sentences across chapters.
  */
 export function buildChapterTranslationBatches<T extends { text: string }>(
@@ -180,45 +286,18 @@ export function buildChapterTranslationBatches<T extends { text: string }>(
   config: Pick<
     LlmConfig,
     'batchStrategy' | 'maxOutputTokens' | 'outputBudgetPercent' | 'sentencesPerBatch'
-  >
+  >,
+  tier: TranslationDegradeTier = 1
 ): T[][] {
   if (slots.length === 0) return [];
-
-  if (config.batchStrategy === 'sentence_count') {
-    const size = Math.max(1, Math.min(500, Number(config.sentencesPerBatch) || 50));
-    const batches: T[][] = [];
-    for (let i = 0; i < slots.length; i += size) {
-      batches.push(slots.slice(i, i + size));
-    }
-    return batches;
-  }
-
-  // Default: pack by configurable percentage (default 85%) of max output tokens
-  const maxOut = Math.max(512, Number(config.maxOutputTokens) || 32768);
-  const budgetPct = Math.min(95, Math.max(50, Number(config.outputBudgetPercent) || 85));
-  const budget = Math.floor(maxOut * (budgetPct / 100));
-  const baseOverhead = 32;
-
   const batches: T[][] = [];
-  let current: T[] = [];
-  let currentTokens = baseOverhead;
-
-  for (const item of slots) {
-    const cost = estimateSentenceOutputTokens(item.text);
-    if (current.length > 0 && currentTokens + cost > budget) {
-      batches.push(current);
-      current = [item];
-      currentTokens = baseOverhead + cost;
-    } else {
-      current.push(item);
-      currentTokens += cost;
-    }
+  let cursor = 0;
+  while (cursor < slots.length) {
+    const next = takeNextTranslationBatch(slots.slice(cursor), config, tier);
+    if (next.length === 0) break;
+    batches.push(next);
+    cursor += next.length;
   }
-
-  if (current.length > 0) {
-    batches.push(current);
-  }
-
   return batches;
 }
 
@@ -282,7 +361,7 @@ export function projectToTargetJson(
     Lexile:
       typeof metadata.Lexile === 'number' && Number.isFinite(metadata.Lexile)
         ? Math.trunc(metadata.Lexile)
-        : null,
+        : 0,
     AuthorIntroduction: metadata.AuthorIntroduction || '',
     BackgroundColor: metadata.BackgroundColor || '',
     Chapters: projectedChapters,
@@ -384,8 +463,10 @@ export function recomputeChapterBoundaryBaseline(chapter: WorkspaceChapter): Wor
 
 export function validateTargetJson(
   json: TargetBookJson,
-  chapters?: WorkspaceChapter[]
+  chapters?: WorkspaceChapter[],
+  options?: { skipImageValidation?: boolean }
 ): JsonValidationResult {
+  const skipImageValidation = Boolean(options?.skipImageValidation);
   const errors: string[] = [];
   const warnings: string[] = [];
   const boundaryChecks: ChapterBoundaryCheckResult[] = [];
@@ -440,10 +521,12 @@ export function validateTargetJson(
 
           const mediaUrl = typeof p.MediaUrl === 'string' ? p.MediaUrl.trim() : '';
           if (p.Type === 2) {
-            if (!mediaUrl || mediaUrl.startsWith('blob:') || mediaUrl.startsWith('data:')) {
-              errors.push(`第 ${cIdx + 1} 章第 ${pIdx + 1} 段图片尚未上传获取线上 URL`);
-            } else if (!/^https?:\/\//i.test(mediaUrl)) {
-              errors.push(`第 ${cIdx + 1} 章第 ${pIdx + 1} 段图片地址 (MediaUrl) 须为有效的 http/https 线上 URL`);
+            if (!skipImageValidation) {
+              if (!mediaUrl || mediaUrl.startsWith('blob:') || mediaUrl.startsWith('data:')) {
+                errors.push(`第 ${cIdx + 1} 章第 ${pIdx + 1} 段图片尚未上传获取线上 URL`);
+              } else if (!/^https?:\/\//i.test(mediaUrl)) {
+                errors.push(`第 ${cIdx + 1} 章第 ${pIdx + 1} 段图片地址 (MediaUrl) 须为有效的 http/https 线上 URL`);
+              }
             }
           } else if (p.Type === 3 || p.Type === 4) {
             if (!mediaUrl || mediaUrl.startsWith('blob:') || mediaUrl.startsWith('data:')) {
@@ -478,16 +561,9 @@ export function validateTargetJson(
     errors.push('名著分类 (Category) 至少需要填写 1 个有效分类');
   }
 
-  if (
-    json.Lexile !== null &&
-    json.Lexile !== undefined &&
-    (typeof json.Lexile !== 'number' || !Number.isInteger(json.Lexile))
-  ) {
-    errors.push('蓝思值 (Lexile) 必须为整数或 null');
-  } else if (
-    typeof json.Lexile === 'number' &&
-    (json.Lexile < -500 || json.Lexile > 3000)
-  ) {
+  if (typeof json.Lexile !== 'number' || !Number.isInteger(json.Lexile)) {
+    errors.push('蓝思值 (Lexile) 必须为整数（默认 0）');
+  } else if (json.Lexile < -500 || json.Lexile > 3000) {
     warnings.push('蓝思值 (Lexile) 数值超出常见范围 (-500 ~ 3000)，请确认无误');
   }
 
@@ -498,12 +574,16 @@ export function validateTargetJson(
   if (!json.AuthorIntroduction.trim()) errors.push('作者介绍 (AuthorIntroduction) 不能为空');
 
   const coverUrl = json.Cover.trim();
-  if (!coverUrl) {
-    errors.push('封面地址 (Cover) 不能为空');
-  } else if (coverUrl.startsWith('blob:') || coverUrl.startsWith('data:')) {
-    errors.push('封面图片仍为本地预览地址 (blob:)，请先在图片上传页上传并回填正式 URL');
-  } else if (!/^https?:\/\//i.test(coverUrl)) {
-    errors.push('封面地址 (Cover) 须为有效的 http/https 线上 URL');
+  if (!skipImageValidation) {
+    if (!coverUrl) {
+      errors.push('封面地址 (Cover) 不能为空');
+    } else if (coverUrl.startsWith('blob:') || coverUrl.startsWith('data:')) {
+      errors.push('封面图片仍为本地预览地址 (blob:)，请先在图片上传页上传并回填正式 URL');
+    } else if (!/^https?:\/\//i.test(coverUrl)) {
+      errors.push('封面地址 (Cover) 须为有效的 http/https 线上 URL');
+    }
+  } else if (!coverUrl) {
+    warnings.push('封面地址 (Cover) 为空（不阻断提交）');
   }
 
   if (
@@ -515,9 +595,6 @@ export function validateTargetJson(
 
   if (!json.Level.trim()) {
     warnings.push('级别 (Level) 尚未填写（可选）');
-  }
-  if (json.Lexile === null || json.Lexile === undefined) {
-    warnings.push('蓝思值 (Lexile) 尚未填写（可选）');
   }
 
   let totalTextSentences = 0;
@@ -583,5 +660,8 @@ export function computeChapterTranslationState(
     updatedAt: prev?.updatedAt,
     translatedSentences,
     totalSentences,
+    activeTier: prev?.activeTier,
+    activeRetryCount: prev?.activeRetryCount,
+    lastFailureDetail: prev?.lastFailureDetail,
   };
 }

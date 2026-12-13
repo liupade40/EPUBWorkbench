@@ -12,6 +12,7 @@ import {
   RotateCcw,
   Trash2,
   Upload,
+  ZoomIn,
 } from 'lucide-react';
 import {
   AuthorProfileRecord,
@@ -21,10 +22,10 @@ import {
 } from '../types/epub';
 import { EPUB_STATUS_META } from '../utils/jsonTransform';
 import { findAuthorProfile } from '../utils/storage';
+import { useImageLightbox } from './ImageLightbox';
 
 interface StepUploadMetadataProps {
   epubFileName: string;
-  hasOriginalEpub: boolean;
   isParsing: boolean;
   parseProgress: number;
   parseStage: string;
@@ -91,6 +92,7 @@ export const StepUploadMetadata: React.FC<StepUploadMetadataProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [libraryFilter, setLibraryFilter] = useState<'all' | 'in_progress' | 'completed'>('all');
   const [selectedLibraryIds, setSelectedLibraryIds] = useState<Set<string>>(new Set());
+  const { openImage } = useImageLightbox();
 
   const filteredBooks = useMemo(() => {
     if (libraryFilter === 'all') return bookRecords;
@@ -630,7 +632,12 @@ export const StepUploadMetadata: React.FC<StepUploadMetadataProps> = ({
                     Lexile: Number.isFinite(parsed) ? parsed : null,
                   });
                 }}
-                placeholder="如 850"
+                onBlur={() => {
+                  if (metadata.Lexile === null || metadata.Lexile === undefined || !Number.isFinite(metadata.Lexile)) {
+                    onUpdateMetadata({ ...metadata, Lexile: 0 });
+                  }
+                }}
+                placeholder="默认 0（如 850）"
                 className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-[#FBF9F5] border border-[#D6CEBE] rounded-md focus:outline-none focus:border-[#1E3A8A]"
               />
             </div>
@@ -663,23 +670,43 @@ export const StepUploadMetadata: React.FC<StepUploadMetadataProps> = ({
               封面 URL 与手动上传 (Cover)<span className="text-[#B91C1C] ml-0.5">*</span>
             </label>
             <div className="flex flex-col sm:flex-row gap-4 items-start">
-              <div
-                className="w-20 h-28 rounded-md border border-[#D6CEBE] overflow-hidden shrink-0 flex items-center justify-center bg-[#F4F0E8]"
-                style={{
-                  backgroundColor: metadata.BackgroundColor || '#F4F0E8',
-                }}
-              >
-                {metadata.Cover ? (
+              {metadata.Cover ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    openImage({
+                      src: metadata.Cover,
+                      title: '书籍封面 (Cover)',
+                      subtitle: metadata.TitleCN || metadata.TitleEN || epubFileName || undefined,
+                    })
+                  }
+                  title="点击查看大图"
+                  aria-label="点击放大查看书籍封面"
+                  className="group relative w-20 h-28 rounded-md border border-[#D6CEBE] overflow-hidden shrink-0 flex items-center justify-center bg-[#F4F0E8] cursor-zoom-in focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A8A]"
+                  style={{
+                    backgroundColor: metadata.BackgroundColor || '#F4F0E8',
+                  }}
+                >
                   <img
                     src={metadata.Cover}
                     alt="书籍封面预览"
                     referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-cover transition-transform duration-150 group-hover:scale-105"
                   />
-                ) : (
+                  <span className="pointer-events-none absolute inset-0 bg-[#1C1917]/0 group-hover:bg-[#1C1917]/25 transition-colors flex items-center justify-center">
+                    <ZoomIn className="w-5 h-5 text-white opacity-0 group-hover:opacity-100 transition-opacity drop-shadow" />
+                  </span>
+                </button>
+              ) : (
+                <div
+                  className="w-20 h-28 rounded-md border border-[#D6CEBE] overflow-hidden shrink-0 flex items-center justify-center bg-[#F4F0E8]"
+                  style={{
+                    backgroundColor: metadata.BackgroundColor || '#F4F0E8',
+                  }}
+                >
                   <span className="text-[11px] text-[#78716C] px-2 text-center">暂无封面</span>
-                )}
-              </div>
+                </div>
+              )}
 
               <div className="flex-1 w-full space-y-2">
                 <input

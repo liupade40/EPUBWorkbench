@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  Image as ImageIcon,
   Loader2,
   Send,
 } from 'lucide-react';
@@ -20,6 +21,10 @@ interface StepSubmitCenterProps {
   validation: JsonValidationResult;
   submitConfig: SubmitApiConfig;
   isSubmitting: boolean;
+  submitStageText?: string | null;
+  pendingImageCount?: number;
+  hasUploadEndpoint?: boolean;
+  compressToWebp?: boolean;
   submitResult: {
     ok: boolean;
     status?: number;
@@ -36,6 +41,7 @@ interface StepSubmitCenterProps {
   onSubmitFinalJson: () => void;
   onDownloadCurrentJson: () => void;
   onDownloadCurrentEpub: () => void;
+  onGoToMediaStep?: () => void;
   onGoToArchives: () => void;
   onPrevStep: () => void;
 }
@@ -45,6 +51,10 @@ export const StepSubmitCenter: React.FC<StepSubmitCenterProps> = ({
   validation,
   submitConfig,
   isSubmitting,
+  submitStageText,
+  pendingImageCount = 0,
+  hasUploadEndpoint = true,
+  compressToWebp = true,
   submitResult,
   hasOriginalEpub,
   activeWorkflowStatus,
@@ -54,6 +64,7 @@ export const StepSubmitCenter: React.FC<StepSubmitCenterProps> = ({
   onSubmitFinalJson,
   onDownloadCurrentJson,
   onDownloadCurrentEpub,
+  onGoToMediaStep,
   onGoToArchives,
   onPrevStep,
 }) => {
@@ -61,6 +72,10 @@ export const StepSubmitCenter: React.FC<StepSubmitCenterProps> = ({
     loadApiConfigCollapsed('submit')
   );
   const canSubmit = validation.valid && Boolean(submitConfig.endpointUrl.trim()) && !isSubmitting;
+  const formattedWirePayload = useMemo(
+    () => JSON.stringify(buildSubmitWirePayload(targetJson), null, 2),
+    [targetJson]
+  );
 
   return (
     <div className="max-w-[1440px] mx-auto px-6 py-6 space-y-6">
@@ -180,18 +195,32 @@ export const StepSubmitCenter: React.FC<StepSubmitCenterProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#44403C] mb-1">超时 (ms)</label>
+                <label className="block text-xs font-medium text-[#44403C] mb-1">超时 (秒)</label>
                 <input
                   type="number"
-                  step="5000"
-                  min="3000"
-                  value={submitConfig.timeoutMs}
+                  step="5"
+                  min="3"
+                  max="600"
+                  value={submitConfig.timeoutMs > 0 ? Math.round(submitConfig.timeoutMs / 1000) : ''}
                   onChange={(e) =>
                     onUpdateSubmitConfig({
                       ...submitConfig,
-                      timeoutMs: Number(e.target.value) || 120000,
+                      timeoutMs:
+                        e.target.value === ''
+                          ? 0
+                          : Math.max(0, Math.round(Number(e.target.value))) * 1000,
                     })
                   }
+                  onBlur={() => {
+                    const clampedSec = Math.min(
+                      600,
+                      Math.max(3, Math.round((submitConfig.timeoutMs || 120000) / 1000))
+                    );
+                    if (clampedSec * 1000 !== submitConfig.timeoutMs) {
+                      onUpdateSubmitConfig({ ...submitConfig, timeoutMs: clampedSec * 1000 });
+                    }
+                  }}
+                  placeholder="120"
                   className="w-full px-3 py-1.5 text-xs font-mono tabular-nums bg-[#FBF9F5] border border-[#D6CEBE] rounded focus:outline-none focus:border-[#1E3A8A]"
                 />
               </div>
@@ -265,13 +294,40 @@ export const StepSubmitCenter: React.FC<StepSubmitCenterProps> = ({
                 <div className="flex items-center gap-2 font-medium">
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
                   <span>
-                    全书元数据、线上图片、完整译文与 Chapters（共 {targetJson.Chapters.length} 章）校验全部通过。
+                    全书元数据、完整译文与 Chapters（共 {targetJson.Chapters.length} 章）校验全部通过。
                   </span>
                 </div>
                 {validation.boundaryCheckedCount > 0 && (
                   <div className="pl-6 text-[11px]">
                     EPUB 章节开头/结尾与解析后 JSON 一致性校验：{validation.boundaryPassedCount}/
                     {validation.boundaryCheckedCount} 章完全一致。
+                  </div>
+                )}
+              </div>
+            )}
+
+            {pendingImageCount > 0 && (
+              <div className="p-3.5 rounded-md bg-[#1E3A8A]/5 border border-[#1E3A8A]/25 text-xs text-[#1E3A8A] space-y-1.5">
+                <div className="flex items-center gap-2 font-medium">
+                  <ImageIcon className="w-4 h-4 shrink-0" />
+                  <span>
+                    检测到 {pendingImageCount} 张本地图片待上传：点击下方按钮后将先自动
+                    {compressToWebp ? '压缩为 WebP 并' : ''}
+                    上传全部图片，全部成功后立即提交结构化 JSON 数据。
+                  </span>
+                </div>
+                {!hasUploadEndpoint && (
+                  <div className="pl-6 text-[11px] text-[#B45309] flex flex-wrap items-center gap-2">
+                    <span>尚未配置图床上传接口 URL，请先前往步骤 04 配置。</span>
+                    {onGoToMediaStep && (
+                      <button
+                        type="button"
+                        onClick={onGoToMediaStep}
+                        className="font-medium underline hover:text-[#92400E]"
+                      >
+                        去配置图床接口
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -316,15 +372,21 @@ export const StepSubmitCenter: React.FC<StepSubmitCenterProps> = ({
               className="w-full inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-[#1E3A8A] rounded-md hover:bg-[#1E3A8A]/90 disabled:opacity-45 transition-colors"
             >
               {isSubmitting ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
               ) : (
-                <Send className="w-4 h-4" />
+                <Send className="w-4 h-4 shrink-0" />
               )}
-              {isSubmitting
-                ? '正在提交完整 JSON...'
-                : submitCount > 0
-                  ? '重新提交完整 JSON 并更新归档'
-                  : '确认提交完整 JSON 并自动归档'}
+              <span className="truncate">
+                {isSubmitting
+                  ? submitStageText || '正在提交完整 JSON...'
+                  : pendingImageCount > 0
+                    ? submitCount > 0
+                      ? `上传 ${pendingImageCount} 张图片并重新提交 JSON`
+                      : `上传 ${pendingImageCount} 张图片并提交完整 JSON`
+                    : submitCount > 0
+                      ? '重新提交完整 JSON 并更新归档'
+                      : '确认提交完整 JSON 并自动归档'}
+              </span>
             </button>
           </div>
 
@@ -424,7 +486,7 @@ export const StepSubmitCenter: React.FC<StepSubmitCenterProps> = ({
             </span>
           </div>
           <pre className="p-4 text-xs font-mono leading-relaxed text-[#1C1917] bg-[#FBF9F5] max-h-[560px] overflow-auto">
-            {JSON.stringify(buildSubmitWirePayload(targetJson), null, 2)}
+            {formattedWirePayload}
           </pre>
         </div>
       </div>

@@ -2,9 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Eye,
   EyeOff,
   Layers,
@@ -16,6 +18,7 @@ import {
   SkipForward,
   Square,
   Trash2,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -24,18 +27,45 @@ import {
   LlmConfig,
   MultiBookTaskState,
   OperationLog,
+  ResponseFormatMode,
   ThinkingEffort,
   ThinkingProtocol,
   TranslationBatchStrategy,
+  TranslationDegradeTier,
+  TranslationDiagnosticsState,
+  TranslationErrorCategory,
   WorkspaceChapter,
 } from '../types/epub';
 import {
   buildChapterTranslationBatches,
+  computeTranslationDegradeTiers,
   countChapterWords,
   EPUB_STATUS_META,
+  MIN_TRANSLATION_BATCH_SENTENCES,
 } from '../utils/jsonTransform';
-import { isLocalOrLanUrl, LlmTestResult, testLlmConnection } from '../utils/apiClients';
+import {
+  isLocalOrLanUrl,
+  LlmTestDebugDetail,
+  LlmTestError,
+  LlmTestResult,
+  testLlmConnection,
+} from '../utils/apiClients';
 import { loadApiConfigCollapsed, saveApiConfigCollapsed } from '../utils/storage';
+
+const ERROR_CATEGORY_LABELS: Record<TranslationErrorCategory, string> = {
+  timeout: '请求超时',
+  json_format: 'JSON 格式错误',
+  count_mismatch: '返回句数不匹配',
+  http_error: '接口状态错误',
+  network: '网络连接异常',
+  unknown: '其他错误',
+};
+
+const RESPONSE_FORMAT_LABELS: Record<ResponseFormatMode, string> = {
+  json_schema: 'JSON Schema (strict)',
+  json_object: 'JSON Object',
+  none: '关闭 (仅靠提示词)',
+};
 
 interface StepTranslationStudioProps {
   chapters: WorkspaceChapter[];
@@ -78,6 +108,10 @@ interface StepTranslationStudioProps {
   onCancelSingleBookInQueue: (bookId: string) => void;
   onRetrySingleBookInQueue: (bookId: string) => void;
   onLoadBookRecord: (record: EpubLibraryRecord) => void;
+  // Degradation tier statistics & error diagnostics
+  translationDiagnostics: TranslationDiagnosticsState;
+  onResetTranslationDiagnostics: () => void;
+  onClearTranslationErrors: () => void;
   onPrevStep: () => void;
   onNextStep: () => void;
 }
@@ -113,6 +147,9 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
   onCancelSingleBookInQueue,
   onRetrySingleBookInQueue,
   onLoadBookRecord,
+  translationDiagnostics,
+  onResetTranslationDiagnostics,
+  onClearTranslationErrors,
   onPrevStep,
   onNextStep,
 }) => {
@@ -126,6 +163,104 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
   );
   const [isTestingLlm, setIsTestingLlm] = useState(false);
   const [configWarning, setConfigWarning] = useState<string | null>(null);
+  const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
+  const [showErrorRecords, setShowErrorRecords] = useState(false);
+  const [expandedErrorIds, setExpandedErrorIds] = useState<Set<string>>(() => new Set());
+  const [expandedChapterFailureIds, setExpandedChapterFailureIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const thinkingBudgetInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleToggleDiagnosticsPanel = () => {
+    setIsDiagnosticsOpen((prev) => {
+      const next = !prev;
+      if (next && translationDiagnostics.errors.length > 0) {
+        setShowErrorRecords(true);
+      }
+      return next;
+    });
+  };
+
+  const degradeTiers = useMemo(() => computeTranslationDegradeTiers(llmConfig), [llmConfig]);
+
+  const diagnosticsSummary = useMemo(() => {
+    const t1 = translationDiagnostics.tiers[1] || { sent: 0, success: 0, failed: 0 };
+    const t2 = translationDiagnostics.tiers[2] || { sent: 0, success: 0, failed: 0 };
+    const t3 = translationDiagnostics.tiers[3] || { sent: 0, success: 0, failed: 0 };
+    const totalSent = t1.sent + t2.sent + t3.sent;
+    const totalSuccess = t1.success + t2.success + t3.success;
+    const totalFailed = t1.failed + t2.failed + t3.failed;
+    const categoryCounts: Record<TranslationErrorCategory, number> = {
+      timeout: 0,
+      json_format: 0,
+      count_mismatch: 0,
+      http_error: 0,
+      network: 0,
+      unknown: 0,
+    };
+    for (const err of translationDiagnostics.errors) {
+      categoryCounts[err.category] = (categoryCounts[err.category] || 0) + 1;
+    }
+    return {
+      totalSent,
+      totalSuccess,
+      totalFailed,
+      categoryCounts,
+    };
+  }, [translationDiagnostics]);
+
+  const handleCopyText = (key: string, text: string) => {
+    if (!navigator.clipboard) return;
+    navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopiedKey(key);
+        setTimeout(() => {
+          setCopiedKey((curr) => (curr === key ? null : curr));
+        }, 1800);
+      })
+      .catch(() => {});
+  };
+
+  const handleCopyDiagnosticsReport = () => {
+    const isSentenceMode = llmConfig.batchStrategy === 'sentence_count';
+    const lines: string[] = [
+      '=== 翻译三级降级统计与报错摘要 ===',
+      `模型：${llmConfig.model || '未配置'} | 策略：${
+        isSentenceMode
+          ? `按固定句数 (${Math.max(10, llmConfig.sentencesPerBatch || 50)} 句/批)`
+          : `按输出预算 (${llmConfig.maxOutputTokens || 32768} tokens × ${Math.min(95, Math.max(50, Number(llmConfig.outputBudgetPercent) || 85))}%)`
+      } | 输出结构：${llmConfig.responseFormatMode || 'json_schema'}`,
+      '',
+      '【三级发送统计】',
+    ];
+    for (const spec of degradeTiers) {
+      const m = translationDiagnostics.tiers[spec.tier] || { sent: 0, success: 0, failed: 0 };
+      const okRate = m.sent > 0 ? ((m.success / m.sent) * 100).toFixed(1) : '0.0';
+      const failRate = m.sent > 0 ? ((m.failed / m.sent) * 100).toFixed(1) : '0.0';
+      const quota = isSentenceMode
+        ? `${spec.sentencesPerBatch} 句/批`
+        : `${spec.tokenBudget.toLocaleString()} tokens/批 (${spec.scalePercent}%)`;
+      lines.push(
+        `- ${spec.shortName} [${quota}]：发送 ${m.sent} 次 | 成功 ${m.success} 次 (${okRate}%) | 失败 ${m.failed} 次 (${failRate}%)`
+      );
+    }
+    if (translationDiagnostics.errors.length > 0) {
+      lines.push('', `【最近报错记录（共 ${translationDiagnostics.errors.length} 条）】`);
+      translationDiagnostics.errors.slice(0, 30).forEach((err, idx) => {
+        const timeStr = new Date(err.timestamp).toLocaleString();
+        const attemptStr =
+          err.attemptIndex === 1
+            ? '首次'
+            : `重试 ${err.attemptIndex - 1}/${err.maxAttemptsInTier - 1}`;
+        lines.push(
+          `${idx + 1}. [${timeStr}] 《${err.bookTitle}》${err.chapterName} | ${err.tierLabel} | ${attemptStr} | ${err.batchSentenceCount} 句 | ${ERROR_CATEGORY_LABELS[err.category]}${err.isFinalStop ? ' [停止翻译]' : ''}\n   错误：${err.errorMessage}`
+        );
+      });
+    }
+    handleCopyText('diagnostics_report', lines.join('\n'));
+  };
   const isLocalLlmUrl = useMemo(() => isLocalOrLanUrl(llmConfig.baseUrl), [llmConfig.baseUrl]);
   const missingLlmFields = useMemo(() => {
     const missing: string[] = [];
@@ -164,9 +299,19 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
     ok: boolean;
     result?: LlmTestResult;
     error?: string;
+    debug?: LlmTestDebugDetail;
     testedAt: number;
   } | null>(null);
+  const [isLlmTestCollapsed, setIsLlmTestCollapsed] = useState(false);
+  const [showLlmTestDebug, setShowLlmTestDebug] = useState(false);
   const testAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      testAbortRef.current?.abort();
+      testAbortRef.current = null;
+    };
+  }, []);
 
   const handleTestLlm = async () => {
     if (isTestingLlm) {
@@ -181,30 +326,42 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
     testAbortRef.current = controller;
     setIsTestingLlm(true);
     setLlmTestOutcome(null);
-    onLog?.('info', '模型测试', `开始测试大模型接口：${llmConfig.model}`);
+    setIsLlmTestCollapsed(false);
+    setShowLlmTestDebug(false);
+    const reqModeLabel = RESPONSE_FORMAT_LABELS[llmConfig.responseFormatMode ?? 'json_schema'];
+    onLog?.('info', '模型测试', `开始测试大模型接口：${llmConfig.model}（输出结构：${reqModeLabel}）`);
 
     try {
-      const result = await testLlmConnection(llmConfig, controller.signal);
+      const result = await testLlmConnection(llmConfig, controller.signal, bookContext);
       setLlmTestOutcome({
         ok: true,
         result,
         testedAt: Date.now(),
       });
+      const modeSummary =
+        result.appliedResponseFormatMode === result.requestedResponseFormatMode
+          ? RESPONSE_FORMAT_LABELS[result.appliedResponseFormatMode]
+          : `${RESPONSE_FORMAT_LABELS[result.requestedResponseFormatMode]} → 回退至 ${RESPONSE_FORMAT_LABELS[result.appliedResponseFormatMode]}`;
       onLog?.(
         'success',
         '模型测试',
-        `大模型「${result.model}」测试通过（耗时 ${result.latencyMs}ms）`
+        `大模型「${result.model}」测试通过（耗时 ${result.latencyMs}ms · 输出结构：${modeSummary}）`
       );
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         onLog?.('warning', '模型测试', '已取消大模型测试');
       } else {
         const msg = err instanceof Error ? err.message : '大模型测试失败';
+        const debug = err instanceof LlmTestError ? err.debug : undefined;
         setLlmTestOutcome({
           ok: false,
           error: msg,
+          debug,
           testedAt: Date.now(),
         });
+        if (debug) {
+          setShowLlmTestDebug(true);
+        }
         onLog?.('error', '模型测试', msg);
       }
     } finally {
@@ -364,7 +521,11 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
               <>
                 <span className="text-xs font-mono text-[#57534E] truncate max-w-[420px]">
                   {llmConfig.model || '未指定模型'} · 温度 {llmConfig.temperature} ·{' '}
-                  {llmConfig.enableThinking ? '思考开启' : '思考关闭'}
+                  {llmConfig.enableThinking
+                    ? '思考开启'
+                    : (llmConfig.thinkingProtocol || 'none') === 'none'
+                      ? '思考跟随模型默认'
+                      : '思考强制关闭'}
                 </span>
                 {missingLlmFields.length > 0 && (
                   <span className="text-xs font-medium text-[#B45309] whitespace-nowrap shrink-0">
@@ -475,12 +636,18 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
 
           <div className="grid grid-cols-2 gap-2">
             <div>
-              <label className="block text-xs font-medium text-[#44403C] mb-1">温度</label>
+              <label
+                className="block text-xs font-medium text-[#44403C] mb-1"
+                title="控制输出随机度（0~2）：翻译推荐 0.2~0.4，值越低人名与 JSON 格式越稳定，值越高措辞越发散"
+              >
+                温度
+              </label>
               <input
                 type="number"
                 step="0.1"
                 min="0"
                 max="2"
+                title="控制输出随机度（0~2）：翻译推荐 0.2~0.4，值越低越忠实稳定"
                 value={llmConfig.temperature}
                 onChange={(e) =>
                   onUpdateLlmConfig({ ...llmConfig, temperature: Number(e.target.value) })
@@ -490,17 +657,33 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
             </div>
             <div>
               <label className="block text-xs font-medium text-[#44403C] mb-1">
-                超时 ({Math.round((llmConfig.timeoutMs || 300000) / 1000)}秒)
+                超时 (秒)
               </label>
               <input
                 type="number"
-                step="10000"
-                min="5000"
-                max="900000"
-                value={llmConfig.timeoutMs}
+                step="10"
+                min="5"
+                max="900"
+                value={llmConfig.timeoutMs > 0 ? Math.round(llmConfig.timeoutMs / 1000) : ''}
                 onChange={(e) =>
-                  onUpdateLlmConfig({ ...llmConfig, timeoutMs: Number(e.target.value) })
+                  onUpdateLlmConfig({
+                    ...llmConfig,
+                    timeoutMs:
+                      e.target.value === ''
+                        ? 0
+                        : Math.max(0, Math.round(Number(e.target.value))) * 1000,
+                  })
                 }
+                onBlur={() => {
+                  const clampedSec = Math.min(
+                    900,
+                    Math.max(5, Math.round((llmConfig.timeoutMs || 300000) / 1000))
+                  );
+                  if (clampedSec * 1000 !== llmConfig.timeoutMs) {
+                    onUpdateLlmConfig({ ...llmConfig, timeoutMs: clampedSec * 1000 });
+                  }
+                }}
+                placeholder="300"
                 className="w-full px-2.5 py-1.5 text-xs font-mono tabular-nums bg-[#FBF9F5] border border-[#D6CEBE] rounded focus:outline-none focus:border-[#1E3A8A]"
               />
             </div>
@@ -654,28 +837,135 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
           ) : (
             <div className="flex flex-wrap items-center gap-4 text-xs bg-[#FBF9F5] border border-[#E5DFD3] rounded-md px-3.5 py-2.5">
               <label className="inline-flex items-center gap-2 text-[#44403C]">
-                <span>单次请求最大句数：</span>
+                <span>单次请求最大句数（最低 {MIN_TRANSLATION_BATCH_SENTENCES} 句）：</span>
                 <input
                   type="number"
-                  min={1}
+                  min={MIN_TRANSLATION_BATCH_SENTENCES}
                   max={500}
                   value={llmConfig.sentencesPerBatch || 50}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
                     onUpdateLlmConfig({
                       ...llmConfig,
-                      sentencesPerBatch: Number(e.target.value) || 50,
-                    })
-                  }
+                      sentencesPerBatch: Number.isFinite(val) ? val : 50,
+                    });
+                  }}
+                  onBlur={() => {
+                    const clamped = Math.max(
+                      MIN_TRANSLATION_BATCH_SENTENCES,
+                      Math.min(500, Math.round(Number(llmConfig.sentencesPerBatch) || 50))
+                    );
+                    if (clamped !== llmConfig.sentencesPerBatch) {
+                      onUpdateLlmConfig({
+                        ...llmConfig,
+                        sentencesPerBatch: clamped,
+                      });
+                    }
+                  }}
                   className="w-20 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-[#D6CEBE] rounded focus:outline-none focus:border-[#1E3A8A]"
                 />
               </label>
               <span className="text-[#57534E]">
-                按每批最多 {llmConfig.sentencesPerBatch || 50} 句顺序请求，严格单章内分批，翻译完本章再开始下一章（不跨章拼接）。
+                按每批最多 {Math.max(MIN_TRANSLATION_BATCH_SENTENCES, Math.round(llmConfig.sentencesPerBatch || 50))} 句顺序请求，严格单章内分批，翻译完本章再开始下一章（最低不低于 {MIN_TRANSLATION_BATCH_SENTENCES} 句）。
               </span>
             </div>
           )}
 
-          {/* Thinking Mode Configuration (Default Off) */}
+          {/* Auto-Degradation 3-Tier Preview (Updates Automatically on Config Change) */}
+          <div className="bg-[#FBF9F5] border border-[#E5DFD3] rounded-md p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-[#1C1917]">
+                自动降级三档配置预览（每级遇超时 / JSON 格式错 / 少句重试 3 次，失败降 10%，最低不低于 {MIN_TRANSLATION_BATCH_SENTENCES} 句）
+              </span>
+              <span className="text-[#57534E]">
+                降级两次（L3）仍失败则停止翻译并输出完整输入与返回
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {degradeTiers.map((spec) => {
+                const isSentenceMode = llmConfig.batchStrategy === 'sentence_count';
+                return (
+                  <div
+                    key={spec.tier}
+                    className="px-3 py-2.5 bg-white border border-[#E5DFD3] rounded flex flex-col justify-between gap-1"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-semibold text-[#1C1917]">{spec.shortName}</span>
+                      <span className="font-mono tabular-nums text-[11px] text-[#57534E]">
+                        {spec.tier === 1
+                          ? '首次发送 + 3 次重试'
+                          : spec.tier === 2
+                            ? '一级降级 -10% + 3 次重试'
+                            : '二级降级 -20% + 3 次重试'}
+                      </span>
+                    </div>
+                    <div className="text-sm font-mono tabular-nums font-semibold text-[#1E3A8A]">
+                      {isSentenceMode ? (
+                        <>
+                          {spec.sentencesPerBatch} 句/批
+                          {spec.clampedToMin && (
+                            <span className="ml-1.5 text-[11px] font-sans font-normal text-[#B45309]">
+                              （已触底 {MIN_TRANSLATION_BATCH_SENTENCES} 句下限）
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          {spec.tokenBudget.toLocaleString()} tokens/批
+                          {spec.tier > 1 && (
+                            <span className="ml-1.5 text-[11px] font-sans font-normal text-[#57534E]">
+                              （单批句数同步 -{100 - spec.scalePercent}%，底线 {MIN_TRANSLATION_BATCH_SENTENCES} 句）
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Structured Output Constraint (response_format) */}
+          <div className="flex flex-wrap items-center gap-3 text-xs bg-[#FBF9F5] border border-[#E5DFD3] rounded-md px-3.5 py-2.5">
+            <span className="font-medium text-[#44403C] whitespace-nowrap">
+              输出结构约束 (response_format)：
+            </span>
+            <div className="flex items-center gap-1 p-0.5 bg-[#F4F0E8] rounded border border-[#E5DFD3]">
+              {(
+                [
+                  { id: 'json_schema', label: 'JSON Schema 严格结构（推荐）' },
+                  { id: 'json_object', label: 'JSON Object 模式' },
+                  { id: 'none', label: '关闭（仅提示词）' },
+                ] as Array<{ id: ResponseFormatMode; label: string }>
+              ).map((opt) => {
+                const activeMode: ResponseFormatMode =
+                  llmConfig.responseFormatMode || 'json_schema';
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      onUpdateLlmConfig({ ...llmConfig, responseFormatMode: opt.id })
+                    }
+                    className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                      activeMode === opt.id
+                        ? 'bg-white text-[#1E3A8A] shadow-xs'
+                        : 'text-[#57534E] hover:text-[#1C1917]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+            <span className="text-[#57534E]">
+              强制模型按合法 JSON Schema 输出，避免中文引号“误作 JSON 边界或漏转义（若接口不支持会自动降级兼容，并内置引号容错修复）
+            </span>
+          </div>
+
+          {/* Thinking Mode Configuration */}
           <div className="flex flex-wrap items-center gap-3 text-xs bg-[#FBF9F5] border border-[#E5DFD3] rounded-md px-3.5 py-2.5">
             <span className="font-medium text-[#44403C] whitespace-nowrap">思考模式（Thinking）：</span>
             <div className="flex items-center gap-1 p-0.5 bg-[#F4F0E8] rounded border border-[#E5DFD3]">
@@ -693,7 +983,9 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
                     : 'text-[#57534E] hover:text-[#1C1917]'
                 }`}
               >
-                关闭（默认）
+                {(llmConfig.thinkingProtocol || 'none') === 'none'
+                  ? '跟随模型默认'
+                  : '强制关闭思考'}
               </button>
               <button
                 type="button"
@@ -731,12 +1023,85 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
                 }}
                 className="px-2 py-1 text-xs bg-white border border-[#D6CEBE] rounded focus:outline-none focus:border-[#1E3A8A]"
               >
-                <option value="none">不额外传参（通用兼容）</option>
+                <option value="none">不传参（由模型默认决定）</option>
                 <option value="enable_thinking">enable_thinking（Qwen / 硅基 / vLLM）</option>
                 <option value="reasoning_effort">reasoning_effort（OpenAI / Gemini 兼容）</option>
                 <option value="thinking_type">thinking.type（豆包 / 智谱 GLM）</option>
               </select>
             </label>
+
+            {llmConfig.enableThinking &&
+              (llmConfig.thinkingProtocol || 'none') === 'enable_thinking' && (() => {
+                const presetValues = [1024, 4096, 8192, 16384];
+                const currentBudget =
+                  llmConfig.thinkingBudget && llmConfig.thinkingBudget > 0
+                    ? Math.floor(llmConfig.thinkingBudget)
+                    : undefined;
+                const selectVal = !currentBudget
+                  ? ''
+                  : presetValues.includes(currentBudget)
+                    ? String(currentBudget)
+                    : 'custom';
+                return (
+                  <div
+                    className="inline-flex flex-wrap items-center gap-1.5 text-[#44403C]"
+                    title="可选：限制思考过程最多消耗的 Token 数（适配阿里云百炼 / 硅基流动等平台的 thinking_budget 参数；选默认不传则兼容 vLLM 等服务）"
+                  >
+                    <span className="whitespace-nowrap">思考预算：</span>
+                    <select
+                      aria-label="思考预算级别"
+                      value={selectVal}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (!val) {
+                          onUpdateLlmConfig({ ...llmConfig, thinkingBudget: undefined });
+                        } else if (val === 'custom') {
+                          if (!currentBudget || presetValues.includes(currentBudget)) {
+                            onUpdateLlmConfig({ ...llmConfig, thinkingBudget: 2048 });
+                          }
+                          requestAnimationFrame(() => {
+                            thinkingBudgetInputRef.current?.focus();
+                            thinkingBudgetInputRef.current?.select();
+                          });
+                        } else {
+                          onUpdateLlmConfig({ ...llmConfig, thinkingBudget: Number(val) });
+                        }
+                      }}
+                      className="px-2 py-1 text-xs bg-white border border-[#D6CEBE] rounded focus:outline-none focus:border-[#1E3A8A]"
+                    >
+                      <option value="">不传（模型默认）</option>
+                      <option value="1024">低 · 1024 tokens</option>
+                      <option value="4096">中 · 4096 tokens</option>
+                      <option value="8192">高 · 8192 tokens</option>
+                      <option value="16384">超高 · 16384 tokens</option>
+                      <option value="custom">自定义数值</option>
+                    </select>
+                    <input
+                      ref={thinkingBudgetInputRef}
+                      type="number"
+                      min="128"
+                      max="65536"
+                      step="256"
+                      aria-label="自定义思考预算 tokens"
+                      value={currentBudget ?? ''}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        if (!raw) {
+                          onUpdateLlmConfig({ ...llmConfig, thinkingBudget: undefined });
+                          return;
+                        }
+                        const num = Math.floor(Number(raw));
+                        onUpdateLlmConfig({
+                          ...llmConfig,
+                          thinkingBudget: Number.isFinite(num) && num > 0 ? num : undefined,
+                        });
+                      }}
+                      placeholder="留空不传"
+                      className="w-24 px-2 py-1 text-xs font-mono tabular-nums bg-white border border-[#D6CEBE] rounded focus:outline-none focus:border-[#1E3A8A]"
+                    />
+                  </div>
+                );
+              })()}
 
             {llmConfig.enableThinking &&
               (llmConfig.thinkingProtocol || 'none') === 'reasoning_effort' && (
@@ -759,20 +1124,53 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
                 </label>
               )}
 
-            <span className="text-[#57534E] font-mono">
+            <span className="text-[#57534E]">
               {(() => {
                 const proto = llmConfig.thinkingProtocol || 'none';
                 const on = Boolean(llmConfig.enableThinking);
                 if (proto === 'enable_thinking') {
-                  return `请求参数：enable_thinking=${on ? 'true' : 'false'}`;
+                  const budget =
+                    on && llmConfig.thinkingBudget && llmConfig.thinkingBudget > 0
+                      ? Math.floor(llmConfig.thinkingBudget)
+                      : null;
+                  return (
+                    <>
+                      {on ? '显式开启' : '显式关闭'} · 请求参数：
+                      <span className="font-mono">
+                        enable_thinking={on ? 'true' : 'false'}
+                        {budget ? `, thinking_budget=${budget}` : ''}
+                      </span>
+                    </>
+                  );
                 }
                 if (proto === 'reasoning_effort') {
-                  return `请求参数：reasoning_effort="${on ? llmConfig.thinkingEffort || 'medium' : 'none'}"`;
+                  return (
+                    <>
+                      {on ? '显式开启' : '显式关闭'} · 请求参数：
+                      <span className="font-mono">
+                        reasoning_effort=&quot;{on ? llmConfig.thinkingEffort || 'medium' : 'none'}&quot;
+                      </span>
+                    </>
+                  );
                 }
                 if (proto === 'thinking_type') {
-                  return `请求参数：thinking={type:"${on ? 'enabled' : 'disabled'}"}`;
+                  return (
+                    <>
+                      {on ? '显式开启' : '显式关闭'} · 请求参数：
+                      <span className="font-mono">
+                        thinking=&#123;type:&quot;{on ? 'enabled' : 'disabled'}&quot;&#125;
+                      </span>
+                    </>
+                  );
                 }
-                return on ? '请求参数：reasoning_effort="medium"' : '当前不附加思考字段';
+                return on ? (
+                  <>
+                    显式开启 · 请求参数：
+                    <span className="font-mono">reasoning_effort=&quot;medium&quot;</span>
+                  </>
+                ) : (
+                  '不附加思考字段（由模型自行决定；如需强制关闭请选择对应协议）'
+                );
               })()}
             </span>
           </div>
@@ -809,64 +1207,653 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
           </div>
         )}
 
-        {llmTestOutcome && (
-          <div
-            className={`p-3.5 rounded-md border text-xs space-y-2 ${
-              llmTestOutcome.ok
-                ? 'bg-[#15803D]/5 border-[#15803D]/25 text-[#1C1917]'
-                : 'bg-[#B91C1C]/5 border-[#B91C1C]/25 text-[#B91C1C]'
-            }`}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 font-semibold">
-                {llmTestOutcome.ok ? (
-                  <>
-                    <CheckCircle2 className="w-4 h-4 text-[#15803D] shrink-0" />
-                    <span className="text-[#15803D]">连接与 JSON 翻译格式测试通过</span>
-                  </>
-                ) : (
-                  <>
-                    <AlertCircle className="w-4 h-4 text-[#B91C1C] shrink-0" />
-                    <span>大模型测试失败</span>
-                  </>
-                )}
-              </div>
-              {llmTestOutcome.ok && llmTestOutcome.result && (
-                <div className="font-mono tabular-nums text-[11px] text-[#57534E] flex flex-wrap items-center gap-2">
-                  <span>模型：{llmTestOutcome.result.model}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>耗时：{llmTestOutcome.result.latencyMs} ms</span>
-                  {llmTestOutcome.result.usage?.totalTokens !== undefined && (
+        {llmTestOutcome && (() => {
+          const testDebug: LlmTestDebugDetail | undefined = llmTestOutcome.result
+            ? {
+                requestedResponseFormatMode: llmTestOutcome.result.requestedResponseFormatMode,
+                appliedResponseFormatMode: llmTestOutcome.result.appliedResponseFormatMode,
+                sentResponseFormat: llmTestOutcome.result.sentResponseFormat,
+                sentSystemPrompt: llmTestOutcome.result.sentSystemPrompt,
+                sentUserPrompt: llmTestOutcome.result.sentUserPrompt,
+                rawOutput: llmTestOutcome.result.rawOutput,
+              }
+            : llmTestOutcome.debug;
+
+          const didFallback =
+            Boolean(testDebug?.appliedResponseFormatMode) &&
+            testDebug?.appliedResponseFormatMode !== testDebug?.requestedResponseFormatMode;
+
+          const schemaJsonText = testDebug?.sentResponseFormat
+            ? JSON.stringify(testDebug.sentResponseFormat, null, 2)
+            : '（未发送 response_format：当前模式为关闭，仅依靠提示词约束 JSON 输出）';
+
+          const combinedPromptText = testDebug
+            ? `[System Prompt]\n${testDebug.sentSystemPrompt}\n\n[User Prompt]\n${testDebug.sentUserPrompt}`
+            : '';
+
+          return (
+            <div
+              className={`rounded-md border text-xs ${
+                isLlmTestCollapsed ? 'px-3.5 py-2.5' : 'p-3.5 space-y-2.5'
+              } ${
+                llmTestOutcome.ok
+                  ? 'bg-[#15803D]/5 border-[#15803D]/25 text-[#1C1917]'
+                  : 'bg-[#B91C1C]/5 border-[#B91C1C]/25 text-[#B91C1C]'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsLlmTestCollapsed((prev) => !prev)}
+                  className="flex flex-wrap items-center gap-1.5 font-semibold text-left hover:opacity-80 transition-opacity"
+                >
+                  {llmTestOutcome.ok ? (
                     <>
-                      <span aria-hidden="true">·</span>
-                      <span>
-                        Token：入 {llmTestOutcome.result.usage.promptTokens ?? '-'} / 出{' '}
-                        {llmTestOutcome.result.usage.completionTokens ?? '-'}
-                      </span>
+                      <CheckCircle2 className="w-4 h-4 text-[#15803D] shrink-0" />
+                      <span className="text-[#15803D]">连接与结构化 JSON 翻译测试通过</span>
+                    </>
+                  ) : (
+                    <>
+                      <AlertCircle className="w-4 h-4 text-[#B91C1C] shrink-0" />
+                      <span>大模型测试失败</span>
                     </>
                   )}
+                </button>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {llmTestOutcome.ok && llmTestOutcome.result && (
+                    <div className="font-mono tabular-nums text-[11px] text-[#57534E] flex flex-wrap items-center gap-2">
+                      <span>模型：{llmTestOutcome.result.model}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>耗时：{llmTestOutcome.result.latencyMs} ms</span>
+                      {llmTestOutcome.result.usage?.totalTokens !== undefined && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>
+                            Token：入 {llmTestOutcome.result.usage.promptTokens ?? '-'} / 出{' '}
+                            {llmTestOutcome.result.usage.completionTokens ?? '-'}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {!isLlmTestCollapsed && testDebug && (
+                    <button
+                      type="button"
+                      onClick={() => setShowLlmTestDebug((prev) => !prev)}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#1E3A8A] bg-white border border-[#D6CEBE] rounded hover:bg-[#F4F0E8] whitespace-nowrap shrink-0"
+                    >
+                      {showLlmTestDebug ? (
+                        <>
+                          <ChevronUp className="w-3 h-3" />
+                          收起输出结构与提示词
+                        </>
+                      ) : (
+                        <>
+                          <ChevronDown className="w-3 h-3" />
+                          查看输出结构、提示词与原始返回
+                        </>
+                      )}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setIsLlmTestCollapsed((prev) => !prev)}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#1C1917] bg-white border border-[#D6CEBE] rounded hover:bg-[#F4F0E8] whitespace-nowrap shrink-0"
+                  >
+                    {isLlmTestCollapsed ? (
+                      <>
+                        <ChevronDown className="w-3 h-3" />
+                        展开测试结果
+                      </>
+                    ) : (
+                      <>
+                        <ChevronUp className="w-3 h-3" />
+                        折叠
+                      </>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    title="关闭测试结果"
+                    aria-label="关闭测试结果"
+                    onClick={() => {
+                      setLlmTestOutcome(null);
+                      setShowLlmTestDebug(false);
+                      setIsLlmTestCollapsed(false);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#57534E] bg-white border border-[#D6CEBE] rounded hover:text-[#B91C1C] hover:border-[#B91C1C]/30 whitespace-nowrap shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                    关闭
+                  </button>
                 </div>
+              </div>
+
+              {!isLlmTestCollapsed && (
+                <>
+                  {testDebug && (
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-[#57534E]">
+                      <span className={didFallback ? 'text-[#B45309] font-medium' : 'text-[#15803D]'}>
+                        输出结构：
+                        {testDebug.appliedResponseFormatMode
+                          ? didFallback
+                            ? `${RESPONSE_FORMAT_LABELS[testDebug.requestedResponseFormatMode]} → 接口不支持，已自动回退至 ${RESPONSE_FORMAT_LABELS[testDebug.appliedResponseFormatMode]}`
+                            : `${RESPONSE_FORMAT_LABELS[testDebug.appliedResponseFormatMode]}（已生效）`
+                          : `${RESPONSE_FORMAT_LABELS[testDebug.requestedResponseFormatMode]}（请求已附带）`}
+                      </span>
+                      {llmTestOutcome.ok && llmTestOutcome.result && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            className={
+                              llmTestOutcome.result.repairedByFallback
+                                ? 'text-[#B45309] font-medium'
+                                : 'text-[#15803D]'
+                            }
+                          >
+                            {llmTestOutcome.result.repairedByFallback
+                              ? '触发中文引号容错修复（建议微调提示词或开启 JSON Schema）'
+                              : '严格 RFC 8259 JSON 解析通过（含对话引号测试）'}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {llmTestOutcome.ok && llmTestOutcome.result ? (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-0.5">
+                  {llmTestOutcome.result.samplePairs.map((pair, idx) => (
+                    <div
+                      key={idx}
+                      className="p-2.5 bg-white border border-[#E5DFD3] rounded space-y-1.5"
+                    >
+                      {pair.tag && (
+                        <div className="text-[11px] font-mono text-[#78716C] flex items-center gap-1.5">
+                          <span className="font-semibold text-[#1C1917] tabular-nums">
+                            #{idx + 1}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{pair.tag}</span>
+                        </div>
+                      )}
+                      <div className="text-[#57534E] font-serif-prose leading-relaxed">
+                        {!pair.tag && `${idx + 1}. `}
+                        {pair.source}
+                      </div>
+                      <div className="text-[#1E3A8A] font-medium leading-relaxed border-t border-[#F4F0E8] pt-1">
+                        {pair.translation}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="leading-relaxed">{llmTestOutcome.error}</div>
+              )}
+
+              {showLlmTestDebug && testDebug && (
+                <div className="pt-2 border-t border-[#E5DFD3] space-y-2.5 text-[#1C1917]">
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                    <div className="bg-white border border-[#E5DFD3] rounded p-2.5 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[11px] text-[#57534E]">
+                          1. 发送的输出结构 (response_format)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText('llm_test_schema', schemaJsonText)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#57534E] bg-[#FBF9F5] border border-[#E5DFD3] rounded hover:bg-[#F4F0E8] whitespace-nowrap shrink-0"
+                        >
+                          {copiedKey === 'llm_test_schema' ? (
+                            <>
+                              <Check className="w-3 h-3 text-[#15803D]" />
+                              已复制
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              复制
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <pre className="p-2 bg-[#FBF9F5] border border-[#E5DFD3] rounded text-[11px] font-mono text-[#1C1917] whitespace-pre-wrap break-all max-h-48 overflow-auto">
+                        {schemaJsonText}
+                      </pre>
+                    </div>
+
+                    <div className="bg-white border border-[#E5DFD3] rounded p-2.5 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[11px] text-[#57534E]">
+                          2. 模型原始返回 (Raw Output)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleCopyText('llm_test_raw', testDebug.rawOutput || '（无返回内容）')
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#57534E] bg-[#FBF9F5] border border-[#E5DFD3] rounded hover:bg-[#F4F0E8] whitespace-nowrap shrink-0"
+                        >
+                          {copiedKey === 'llm_test_raw' ? (
+                            <>
+                              <Check className="w-3 h-3 text-[#15803D]" />
+                              已复制
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3 h-3" />
+                              复制
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <pre className="p-2 bg-[#FBF9F5] border border-[#E5DFD3] rounded text-[11px] font-mono text-[#1C1917] whitespace-pre-wrap break-all max-h-48 overflow-auto">
+                        {testDebug.rawOutput || '（未收到模型文本返回）'}
+                      </pre>
+                    </div>
+                  </div>
+
+                  <div className="bg-white border border-[#E5DFD3] rounded p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[11px] text-[#57534E]">
+                        3. 实际发送的提示词 (System Prompt + User Prompt，与正式章节翻译完全一致)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText('llm_test_prompt', combinedPromptText)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] text-[#57534E] bg-[#FBF9F5] border border-[#E5DFD3] rounded hover:bg-[#F4F0E8] whitespace-nowrap shrink-0"
+                      >
+                        {copiedKey === 'llm_test_prompt' ? (
+                          <>
+                            <Check className="w-3 h-3 text-[#15803D]" />
+                            已复制
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            复制
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <pre className="p-2 bg-[#FBF9F5] border border-[#E5DFD3] rounded text-[11px] font-mono text-[#1C1917] whitespace-pre-wrap break-words max-h-56 overflow-auto">
+                      {combinedPromptText}
+                    </pre>
+                  </div>
+                </div>
+              )}
+                </>
+              )}
+            </div>
+          );
+        })()}
+      </div>
+
+      {/* 3-Tier Degradation Statistics & Error History Panel (collapsed by default) */}
+      <div
+        className={`bg-[#FFFFFF] border rounded-lg transition-colors ${
+          diagnosticsSummary.totalFailed > 0
+            ? 'border-[#B91C1C]/30'
+            : 'border-[#E5DFD3]'
+        } ${isDiagnosticsOpen ? 'p-5 space-y-4' : 'px-5 py-3.5'}`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <button
+            type="button"
+            onClick={handleToggleDiagnosticsPanel}
+            className="text-left space-y-0.5 min-w-0 flex-1 group"
+          >
+            <h2 className="text-sm font-semibold text-[#1C1917] group-hover:text-[#1E3A8A] transition-colors">
+              三级降级发送统计与报错记录（用于评估与调优句子/Token 配置）
+            </h2>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[#57534E] font-mono tabular-nums">
+              <span>累计请求 {diagnosticsSummary.totalSent} 次</span>
+              <span aria-hidden="true">·</span>
+              <span className="text-[#15803D]">
+                成功 {diagnosticsSummary.totalSuccess} 次 (
+                {diagnosticsSummary.totalSent > 0
+                  ? ((diagnosticsSummary.totalSuccess / diagnosticsSummary.totalSent) * 100).toFixed(1)
+                  : '0.0'}
+                %)
+              </span>
+              <span aria-hidden="true">·</span>
+              <span
+                className={
+                  diagnosticsSummary.totalFailed > 0
+                    ? 'text-[#B91C1C] font-semibold'
+                    : 'text-[#57534E]'
+                }
+              >
+                失败 {diagnosticsSummary.totalFailed} 次 (
+                {diagnosticsSummary.totalSent > 0
+                  ? ((diagnosticsSummary.totalFailed / diagnosticsSummary.totalSent) * 100).toFixed(1)
+                  : '0.0'}
+                %)
+              </span>
+              <span aria-hidden="true">·</span>
+              <span
+                className={
+                  translationDiagnostics.errors.length > 0 ? 'text-[#B91C1C]' : 'text-[#57534E]'
+                }
+              >
+                已记录报错 {translationDiagnostics.errors.length} 条
+              </span>
+            </div>
+          </button>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {isDiagnosticsOpen && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowErrorRecords((v) => !v)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-[#1C1917] bg-[#F4F0E8] border border-[#D6CEBE] rounded-md hover:bg-[#EBE6DF] whitespace-nowrap shrink-0"
+                >
+                  {showErrorRecords ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                  {showErrorRecords
+                    ? '收起报错明细'
+                    : `查看报错明细 (${translationDiagnostics.errors.length})`}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={
+                    diagnosticsSummary.totalSent === 0 && translationDiagnostics.errors.length === 0
+                  }
+                  onClick={handleCopyDiagnosticsReport}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-[#1E3A8A] bg-white border border-[#1E3A8A]/30 rounded-md hover:bg-[#1E3A8A]/5 disabled:opacity-45 whitespace-nowrap shrink-0"
+                >
+                  {copiedKey === 'diagnostics_report' ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-[#15803D]" />
+                      已复制摘要
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      复制统计与报错摘要
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={
+                    diagnosticsSummary.totalSent === 0 && translationDiagnostics.errors.length === 0
+                  }
+                  onClick={onResetTranslationDiagnostics}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-[#57534E] bg-white border border-[#D6CEBE] rounded-md hover:text-[#B91C1C] hover:border-[#B91C1C]/30 disabled:opacity-45 whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  重置统计
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={handleToggleDiagnosticsPanel}
+              className={`inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-md border whitespace-nowrap shrink-0 transition-colors ${
+                !isDiagnosticsOpen && diagnosticsSummary.totalFailed > 0
+                  ? 'text-[#B91C1C] bg-[#B91C1C]/5 border-[#B91C1C]/30 hover:bg-[#B91C1C]/10'
+                  : 'text-[#1C1917] bg-[#F4F0E8] border-[#D6CEBE] hover:bg-[#EBE6DF]'
+              }`}
+            >
+              {isDiagnosticsOpen ? (
+                <>
+                  <ChevronUp className="w-3.5 h-3.5" />
+                  收起面板
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="w-3.5 h-3.5" />
+                  {diagnosticsSummary.totalFailed > 0
+                    ? `展开查看失败与统计 (${diagnosticsSummary.totalFailed})`
+                    : '展开统计与报错'}
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {isDiagnosticsOpen && (
+          <>
+            {/* 3-Tier Metrics Table */}
+            <div className="overflow-x-auto border border-[#E5DFD3] rounded-md">
+              <table className="w-full text-xs text-left border-collapse">
+            <thead>
+              <tr className="bg-[#FBF9F5] border-b border-[#E5DFD3] text-[#57534E]">
+                <th className="py-2 px-3 font-medium">降级级别</th>
+                <th className="py-2 px-3 font-medium">当前配置额度</th>
+                <th className="py-2 px-3 font-medium text-right">发送次数</th>
+                <th className="py-2 px-3 font-medium text-right">成功次数</th>
+                <th className="py-2 px-3 font-medium text-right">失败次数</th>
+                <th className="py-2 px-3 font-medium text-right">成功率</th>
+                <th className="py-2 px-3 font-medium text-right">失败率</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#E5DFD3] font-mono tabular-nums">
+              {degradeTiers.map((spec) => {
+                const m = translationDiagnostics.tiers[spec.tier as TranslationDegradeTier] || {
+                  sent: 0,
+                  success: 0,
+                  failed: 0,
+                };
+                const successRate = m.sent > 0 ? (m.success / m.sent) * 100 : null;
+                const failRate = m.sent > 0 ? (m.failed / m.sent) * 100 : null;
+                const isSentenceMode = llmConfig.batchStrategy === 'sentence_count';
+
+                return (
+                  <tr key={spec.tier} className="bg-white hover:bg-[#FBF9F5]/70">
+                    <td className="py-2.5 px-3 font-sans font-medium text-[#1C1917] whitespace-nowrap">
+                      {spec.name}
+                    </td>
+                    <td className="py-2.5 px-3 text-[#44403C] whitespace-nowrap">
+                      {isSentenceMode
+                        ? `${spec.sentencesPerBatch} 句/批${spec.clampedToMin ? '（底线）' : ''}`
+                        : `${spec.tokenBudget.toLocaleString()} tokens/批`}
+                    </td>
+                    <td className="py-2.5 px-3 text-right text-[#1C1917]">{m.sent}</td>
+                    <td className="py-2.5 px-3 text-right text-[#15803D]">{m.success}</td>
+                    <td
+                      className={`py-2.5 px-3 text-right ${
+                        m.failed > 0 ? 'text-[#B91C1C]' : 'text-[#57534E]'
+                      }`}
+                    >
+                      {m.failed}
+                    </td>
+                    <td className="py-2.5 px-3 text-right text-[#15803D] font-medium">
+                      {successRate !== null ? `${successRate.toFixed(1)}%` : '—'}
+                    </td>
+                    <td
+                      className={`py-2.5 px-3 text-right font-medium ${
+                        failRate !== null && failRate > 0 ? 'text-[#B91C1C]' : 'text-[#57534E]'
+                      }`}
+                    >
+                      {failRate !== null ? `${failRate.toFixed(1)}%` : '—'}
+                    </td>
+                  </tr>
+                );
+              })}
+              <tr className="bg-[#FBF9F5] font-semibold">
+                <td className="py-2.5 px-3 font-sans text-[#1C1917]">合计</td>
+                <td className="py-2.5 px-3 font-sans font-normal text-[#78716C]">
+                  最低限制 {MIN_TRANSLATION_BATCH_SENTENCES} 句/批
+                </td>
+                <td className="py-2.5 px-3 text-right text-[#1C1917]">
+                  {diagnosticsSummary.totalSent}
+                </td>
+                <td className="py-2.5 px-3 text-right text-[#15803D]">
+                  {diagnosticsSummary.totalSuccess}
+                </td>
+                <td
+                  className={`py-2.5 px-3 text-right ${
+                    diagnosticsSummary.totalFailed > 0 ? 'text-[#B91C1C]' : 'text-[#57534E]'
+                  }`}
+                >
+                  {diagnosticsSummary.totalFailed}
+                </td>
+                <td className="py-2.5 px-3 text-right text-[#15803D]">
+                  {diagnosticsSummary.totalSent > 0
+                    ? `${((diagnosticsSummary.totalSuccess / diagnosticsSummary.totalSent) * 100).toFixed(1)}%`
+                    : '—'}
+                </td>
+                <td
+                  className={`py-2.5 px-3 text-right ${
+                    diagnosticsSummary.totalFailed > 0 ? 'text-[#B91C1C]' : 'text-[#57534E]'
+                  }`}
+                >
+                  {diagnosticsSummary.totalSent > 0
+                    ? `${((diagnosticsSummary.totalFailed / diagnosticsSummary.totalSent) * 100).toFixed(1)}%`
+                    : '—'}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        {/* Recorded Error Messages & Input/Output Inspector */}
+        {showErrorRecords && (
+          <div className="space-y-3 pt-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2 text-[#57534E]">
+                <span className="font-medium text-[#1C1917]">错误分类汇总：</span>
+                {(Object.keys(ERROR_CATEGORY_LABELS) as TranslationErrorCategory[]).map((cat) => {
+                  const cnt = diagnosticsSummary.categoryCounts[cat] || 0;
+                  if (cnt === 0) return null;
+                  return (
+                    <span key={cat} className="font-mono tabular-nums text-[#B91C1C]">
+                      {ERROR_CATEGORY_LABELS[cat]} {cnt}
+                    </span>
+                  );
+                })}
+                {translationDiagnostics.errors.length === 0 && (
+                  <span className="text-[#78716C]">暂无报错记录</span>
+                )}
+              </div>
+
+              {translationDiagnostics.errors.length > 0 && (
+                <button
+                  type="button"
+                  onClick={onClearTranslationErrors}
+                  className="text-[#57534E] hover:text-[#B91C1C] whitespace-nowrap shrink-0"
+                >
+                  仅清空报错明细
+                </button>
               )}
             </div>
 
-            {llmTestOutcome.ok && llmTestOutcome.result ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
-                {llmTestOutcome.result.samplePairs.map((pair, idx) => (
-                  <div
-                    key={idx}
-                    className="p-2 bg-white border border-[#E5DFD3] rounded space-y-0.5"
-                  >
-                    <div className="text-[#57534E] font-serif-prose">
-                      {idx + 1}. {pair.source}
+            {translationDiagnostics.errors.length > 0 && (
+              <div className="max-h-[420px] overflow-y-auto divide-y divide-[#E5DFD3] border border-[#E5DFD3] rounded-md">
+                {translationDiagnostics.errors.map((err) => {
+                  const isExpanded = expandedErrorIds.has(err.id);
+                  const attemptText =
+                    err.attemptIndex === 1
+                      ? '首次发送'
+                      : `第 ${err.attemptIndex - 1}/${err.maxAttemptsInTier - 1} 次重试`;
+                  return (
+                    <div
+                      key={err.id}
+                      className={`p-3.5 space-y-2 text-xs ${
+                        err.isFinalStop ? 'bg-[#B91C1C]/[0.03]' : 'bg-white'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1 min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2 text-[#57534E] font-mono tabular-nums">
+                            <span>{new Date(err.timestamp).toLocaleTimeString()}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-sans font-semibold text-[#1C1917]">
+                              {err.bookTitle} / {err.chapterName}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-[#1E3A8A] font-medium">{err.tierLabel}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{attemptText}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{err.batchSentenceCount} 句</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-sans font-medium text-[#B91C1C]">
+                              {ERROR_CATEGORY_LABELS[err.category]}
+                              {err.isFinalStop ? '（已停止翻译）' : ''}
+                            </span>
+                          </div>
+                          <div className="text-[#B91C1C] break-words leading-relaxed">
+                            {err.errorMessage}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedErrorIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(err.id)) next.delete(err.id);
+                              else next.add(err.id);
+                              return next;
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-[#1E3A8A] bg-[#FBF9F5] border border-[#D6CEBE] rounded hover:bg-[#F4F0E8] whitespace-nowrap shrink-0"
+                        >
+                          {isExpanded ? '收起输入与返回' : '查看输入与返回'}
+                        </button>
+                      </div>
+
+                      {isExpanded && (
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-[#E5DFD3]/70">
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between">
+                              <span className="font-medium text-[#44403C]">
+                                发送输入内容（Prompt & 原句）
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyText(`in_${err.id}`, err.requestInput)}
+                                className="inline-flex items-center gap-1 text-[11px] text-[#1E3A8A] hover:underline"
+                              >
+                                {copiedKey === `in_${err.id}` ? '已复制' : '复制输入'}
+                              </button>
+                            </div>
+                            <pre className="p-2.5 bg-[#FBF9F5] border border-[#E5DFD3] rounded max-h-56 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-[#1C1917] leading-relaxed">
+                              {err.requestInput || '（无输入内容）'}
+                            </pre>
+                          </div>
+
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between">
+                              <span className="font-medium text-[#44403C]">
+                                模型原始返回结果（Raw Output）
+                              </span>
+                              <button
+                                type="button"
+                                disabled={!err.rawOutput}
+                                onClick={() => handleCopyText(`out_${err.id}`, err.rawOutput)}
+                                className="inline-flex items-center gap-1 text-[11px] text-[#1E3A8A] hover:underline disabled:opacity-40"
+                              >
+                                {copiedKey === `out_${err.id}` ? '已复制' : '复制返回'}
+                              </button>
+                            </div>
+                            <pre className="p-2.5 bg-[#FBF9F5] border border-[#E5DFD3] rounded max-h-56 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-[#1C1917] leading-relaxed">
+                              {err.rawOutput || '（无返回内容，例如请求超时或网络连接中断）'}
+                            </pre>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                    <div className="text-[#1E3A8A] font-medium">{pair.translation}</div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
-            ) : (
-              <div>{llmTestOutcome.error}</div>
             )}
           </div>
+        )}
+          </>
         )}
       </div>
 
@@ -1414,7 +2401,14 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
                           {status === 'translating' && (
                             <span className="inline-flex items-center gap-1 text-[#1E3A8A] font-medium">
                               <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              翻译中...
+                              翻译中
+                              {state?.activeTier
+                                ? ` (级别 ${state.activeTier}${
+                                    state.activeRetryCount && state.activeRetryCount > 0
+                                      ? ` · 第 ${state.activeRetryCount}/3 次重试`
+                                      : ''
+                                  })`
+                                : '...'}
                             </span>
                           )}
                           {status === 'completed' && (
@@ -1495,8 +2489,84 @@ export const StepTranslationStudio: React.FC<StepTranslationStudioProps> = ({
                     </div>
 
                     {state?.error && status === 'failed' && (
-                      <div className="p-2.5 rounded bg-[#B91C1C]/5 border border-[#B91C1C]/20 text-xs text-[#B91C1C]">
-                        错误：{state.error}
+                      <div className="p-2.5 rounded bg-[#B91C1C]/5 border border-[#B91C1C]/20 text-xs text-[#B91C1C] space-y-2">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <span className="break-words flex-1">错误：{state.error}</span>
+                          {state.lastFailureDetail && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedChapterFailureIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(chap.id)) next.delete(chap.id);
+                                  else next.add(chap.id);
+                                  return next;
+                                })
+                              }
+                              className="px-2 py-0.5 text-[11px] font-medium text-[#1E3A8A] bg-white border border-[#1E3A8A]/30 rounded hover:bg-[#1E3A8A]/5 whitespace-nowrap shrink-0"
+                            >
+                              {expandedChapterFailureIds.has(chap.id)
+                                ? '收起输入与返回'
+                                : '查看输入与返回结果'}
+                            </button>
+                          )}
+                        </div>
+
+                        {state.lastFailureDetail && expandedChapterFailureIds.has(chap.id) && (
+                          <div className="space-y-2 pt-2 border-t border-[#B91C1C]/15 text-[#1C1917]">
+                            <div className="text-[11px] font-mono tabular-nums text-[#57534E]">
+                              停止时状态：级别 {state.lastFailureDetail.tier} · 本批{' '}
+                              {state.lastFailureDetail.batchSentenceCount} 句 ·{' '}
+                              {ERROR_CATEGORY_LABELS[state.lastFailureDetail.category]}
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="font-medium text-[#44403C]">
+                                  发送输入（Prompt & 原句）
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleCopyText(
+                                      `chap_in_${chap.id}`,
+                                      state.lastFailureDetail!.requestInput
+                                    )
+                                  }
+                                  className="text-[#1E3A8A] hover:underline"
+                                >
+                                  {copiedKey === `chap_in_${chap.id}` ? '已复制' : '复制输入'}
+                                </button>
+                              </div>
+                              <pre className="p-2 bg-white border border-[#E5DFD3] rounded max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px]">
+                                {state.lastFailureDetail.requestInput || '（无输入内容）'}
+                              </pre>
+                            </div>
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="font-medium text-[#44403C]">
+                                  模型原始返回结果（Raw Output）
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={!state.lastFailureDetail.rawOutput}
+                                  onClick={() =>
+                                    handleCopyText(
+                                      `chap_out_${chap.id}`,
+                                      state.lastFailureDetail!.rawOutput
+                                    )
+                                  }
+                                  className="text-[#1E3A8A] hover:underline disabled:opacity-40"
+                                >
+                                  {copiedKey === `chap_out_${chap.id}` ? '已复制' : '复制返回'}
+                                </button>
+                              </div>
+                              <pre className="p-2 bg-white border border-[#E5DFD3] rounded max-h-40 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px]">
+                                {state.lastFailureDetail.rawOutput ||
+                                  '（无返回内容，例如请求超时或网络连接中断）'}
+                              </pre>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { History, Loader2, RotateCcw, Save } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { History, Loader2, RefreshCw, RotateCcw, Save } from 'lucide-react';
 import {
   AuthorProfileRecord,
   BookArchiveRecord,
@@ -14,6 +14,8 @@ import {
   PendingDeleteAction,
   PipelineStep,
   SubmitApiConfig,
+  TranslationDiagnosticsState,
+  TranslationErrorRecord,
   UndoDeleteSnapshot,
   UploadApiConfig,
   WorkspaceChapter,
@@ -34,10 +36,17 @@ import {
 import {
   submitBookJson,
   translateChapterWithLlm,
+  TranslationAttemptEvent,
+  TranslationStopError,
   uploadImageAsset,
 } from './utils/apiClients';
 import {
+  formatCompressionSavings,
+  WebpCompressionResult,
+} from './utils/imageCompression';
+import {
   clearWorkspaceDraft,
+  createEmptyTranslationDiagnostics,
   deleteBookRecord,
   findAuthorProfile,
   listArchiveRecords,
@@ -47,6 +56,7 @@ import {
   loadLlmConfig,
   loadMultiBookConcurrency,
   loadSubmitConfig,
+  loadTranslationDiagnostics,
   loadUploadConfig,
   loadWorkspaceDraft,
   mergeAuthorProfilesFromBooks,
@@ -56,6 +66,7 @@ import {
   saveLlmConfig,
   saveMultiBookConcurrency,
   saveSubmitConfig,
+  saveTranslationDiagnostics,
   saveUploadConfig,
   saveWorkspaceDraft,
   upsertAuthorProfile,
@@ -68,6 +79,7 @@ import { StepPreviewReader } from './components/StepPreviewReader';
 import { StepSubmitCenter } from './components/StepSubmitCenter';
 import { DeleteConfirmModal } from './components/DeleteConfirmModal';
 import { DuplicateEpubModal } from './components/DuplicateEpubModal';
+import { ReparseEpubModal, ReparseEpubOptions } from './components/ReparseEpubModal';
 import { UndoToast } from './components/UndoToast';
 import { OperationLogsDrawer } from './components/OperationLogsDrawer';
 
@@ -78,7 +90,7 @@ const EMPTY_METADATA: BookMetadata = {
   Description: '',
   Cover: '',
   Level: '',
-  Lexile: null,
+  Lexile: 0,
   AuthorIntroduction: '',
   BackgroundColor: '#F4F0E8',
   Category: [''],
@@ -162,6 +174,7 @@ export default function App() {
   // Upload & Submit runtime state
   const [isBatchUploading, setIsBatchUploading] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitStageText, setSubmitStageText] = useState<string | null>(null);
   const [submitResult, setSubmitResult] = useState<{
     ok: boolean;
     status?: number;
@@ -187,7 +200,11 @@ export default function App() {
   } | null>(null);
   const [logs, setLogs] = useState<OperationLog[]>([]);
   const [isLogsOpen, setIsLogsOpen] = useState(false);
+  const [isReparseModalOpen, setIsReparseModalOpen] = useState(false);
+  const [isReparsing, setIsReparsing] = useState(false);
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(null);
+  const [translationDiagnostics, setTranslationDiagnostics] =
+    useState<TranslationDiagnosticsState>(() => loadTranslationDiagnostics());
 
   // Mutable refs for async loops
   const chaptersRef = useRef(chapters);
@@ -232,6 +249,101 @@ export default function App() {
     },
     []
   );
+
+  const recordTranslationAttemptEvent = useCallback(
+    (
+      bookTitle: string,
+      chapterId: string,
+      chapterName: string,
+      event: TranslationAttemptEvent
+    ) => {
+      const now = Date.now();
+      setTranslationDiagnostics((prev) => {
+        const tierPrev = prev.tiers[event.tier] || { sent: 0, success: 0, failed: 0 };
+        const nextTiers: TranslationDiagnosticsState['tiers'] = {
+          ...prev.tiers,
+          [event.tier]: {
+            sent: tierPrev.sent + 1,
+            success: tierPrev.success + (event.ok ? 1 : 0),
+            failed: tierPrev.failed + (event.ok ? 0 : 1),
+          },
+        };
+
+        let nextErrors = prev.errors;
+        if (!event.ok) {
+          const errRecord: TranslationErrorRecord = {
+            id: makeId('terr'),
+            timestamp: now,
+            bookTitle: bookTitle || '当前书籍',
+            chapterId,
+            chapterName: chapterName || '未命名章节',
+            tier: event.tier,
+            tierLabel: event.tierLabel,
+            attemptIndex: event.attemptIndex,
+            maxAttemptsInTier: event.maxAttemptsInTier,
+            batchSentenceCount: event.batchSentenceCount,
+            category: event.category || 'unknown',
+            errorMessage: event.errorMessage || '翻译请求失败',
+            requestInput: event.requestInput,
+            rawOutput: event.rawOutput,
+            isFinalStop: Boolean(event.isFinalStop),
+          };
+          nextErrors = [errRecord, ...prev.errors].slice(0, 60);
+        }
+
+        const nextState: TranslationDiagnosticsState = {
+          tiers: nextTiers,
+          errors: nextErrors,
+          updatedAt: now,
+        };
+        saveTranslationDiagnostics(nextState);
+        return nextState;
+      });
+
+      if (!event.ok) {
+        const attemptLabel =
+          event.attemptIndex === 1
+            ? '首次发送'
+            : `第 ${event.attemptIndex - 1}/${event.maxAttemptsInTier - 1} 次重试`;
+        if (event.willDegradeToTier) {
+          appendLog(
+            'warning',
+            '自动降级',
+            `「${chapterName}」${event.tierLabel}（${event.batchSentenceCount} 句）${attemptLabel}失败，自动降级 -10% 至级别 ${event.willDegradeToTier}${
+              event.nextBatchSentenceCount ? `（${event.nextBatchSentenceCount} 句/批）` : ''
+            }继续发送：${event.errorMessage || ''}`
+          );
+        } else if (!event.isFinalStop) {
+          appendLog(
+            'warning',
+            '翻译重试',
+            `「${chapterName}」${event.tierLabel}（${event.batchSentenceCount} 句）${attemptLabel}失败，将自动重试：${event.errorMessage || ''}`
+          );
+        }
+      }
+    },
+    [appendLog]
+  );
+
+  const handleResetTranslationDiagnostics = useCallback(() => {
+    const empty = createEmptyTranslationDiagnostics();
+    setTranslationDiagnostics(empty);
+    saveTranslationDiagnostics(empty);
+    appendLog('info', '翻译统计', '已重置三级降级统计与报错记录');
+  }, [appendLog]);
+
+  const handleClearTranslationErrors = useCallback(() => {
+    setTranslationDiagnostics((prev) => {
+      const next: TranslationDiagnosticsState = {
+        ...prev,
+        errors: [],
+        updatedAt: Date.now(),
+      };
+      saveTranslationDiagnostics(next);
+      return next;
+    });
+    appendLog('info', '报错记录', '已清空历史报错记录（三级发送统计已保留）');
+  }, [appendLog]);
 
   // Hydrate draft + media + book records from IndexedDB on mount
   useEffect(() => {
@@ -296,7 +408,7 @@ export default function App() {
               ? Math.trunc(rawLexile)
               : typeof rawLexile === 'string' && /^-?\d+$/.test(rawLexile.trim())
                 ? parseInt(rawLexile.trim(), 10)
-                : null;
+                : 0;
           if (rawMeta.Author.trim() && !rawMeta.AuthorIntroduction.trim()) {
             const matched = findAuthorProfile(rawMeta.Author, mergedProfiles);
             if (matched?.authorIntroduction) {
@@ -477,6 +589,23 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [hydrated, mediaAssets]);
 
+  // Abort active translation requests and revoke blob preview URLs on unmount
+  useEffect(() => {
+    const singleAbortMap = abortControllersRef.current;
+    const multiAbortMap = multiBookAbortMapRef.current;
+    return () => {
+      singleAbortMap.forEach((ctrl) => ctrl.abort());
+      singleAbortMap.clear();
+      multiAbortMap.forEach((ctrl) => ctrl.abort());
+      multiAbortMap.clear();
+      Object.values(mediaAssetsRef.current).forEach((asset) => {
+        if (asset.previewUrl?.startsWith('blob:')) {
+          URL.revokeObjectURL(asset.previewUrl);
+        }
+      });
+    };
+  }, []);
+
   // Derived Target JSON, Validation & Workflow Status
   const targetJson = useMemo(
     () => projectToTargetJson(metadata, chapters, mediaAssets),
@@ -484,9 +613,30 @@ export default function App() {
   );
 
   const jsonValidation = useMemo(
-    () => validateTargetJson(targetJson, chapters),
+    () => validateTargetJson(targetJson, chapters, { skipImageValidation: true }),
     [targetJson, chapters]
   );
+
+  const pendingSubmitImageCount = useMemo(() => {
+    const seen = new Set<string>();
+    const consider = (assetId?: string, currentUrl?: string) => {
+      if (!assetId || seen.has(assetId)) return;
+      if (currentUrl && /^https?:\/\//i.test(currentUrl.trim())) return;
+      const a = mediaAssets[assetId];
+      if (!a) return;
+      if (a.remoteUrl && /^https?:\/\//i.test(a.remoteUrl.trim())) return;
+      if (a.status === 'pending' || a.status === 'error') {
+        seen.add(assetId);
+      }
+    };
+    consider(metadata.CoverAssetId, metadata.Cover);
+    for (const chap of chapters) {
+      for (const p of chap.Paragraphs) {
+        if (p.Type === 2) consider(p.AssetId, p.MediaUrl);
+      }
+    }
+    return seen.size;
+  }, [metadata.Cover, metadata.CoverAssetId, chapters, mediaAssets]);
 
   const progressStats = useMemo(
     () => computeWorkspaceProgressStats(metadata, chapters, mediaAssets),
@@ -719,6 +869,276 @@ export default function App() {
       }
     },
     [appendLog]
+  );
+
+  // Re-extract current loaded EPUB directly from locally stored binary blob
+  const handleConfirmReparseEpub = useCallback(
+    async (options: ReparseEpubOptions) => {
+      if (!epubBlob) return;
+
+      queueStopRequestedRef.current = true;
+      abortControllersRef.current.forEach((ctrl) => ctrl.abort());
+      abortControllersRef.current.clear();
+      setIsQueueRunning(false);
+      setActiveTranslatingChapterId(null);
+
+      setIsReparsing(true);
+      setIsParsing(true);
+      setParseProgress(0);
+      setParseStage('正在从原 EPUB 重新提取...');
+      setParseError(null);
+      setParseWarnings([]);
+
+      try {
+        const prevMetadata = metadataRef.current;
+        const prevChapters = chaptersRef.current;
+        const prevAssets = mediaAssetsRef.current;
+        const prevActiveChap = prevChapters.find((c) => c.id === activeChapterId) || null;
+        const prevActiveIndex = prevActiveChap
+          ? prevChapters.findIndex((c) => c.id === prevActiveChap.id)
+          : 0;
+        const prevActiveSourceHref = prevActiveChap?.SourceHref || '';
+
+        // Build lookup maps for optional preservation before replacing state
+        const translationsByChapterHref = new Map<string, Map<string, string>>();
+        const globalTranslationMap = new Map<string, string>();
+        if (options.preserveTranslationsAndMedia) {
+          for (const chap of prevChapters) {
+            const hrefKey = (chap.SourceHref || '').toLowerCase();
+            let chapMap = translationsByChapterHref.get(hrefKey);
+            if (!chapMap) {
+              chapMap = new Map<string, string>();
+              translationsByChapterHref.set(hrefKey, chapMap);
+            }
+            for (const para of chap.Paragraphs) {
+              if (para.Type !== 1) continue;
+              for (const s of para.Sentences) {
+                const enKey = s.Text.replace(/\s+/g, ' ').trim();
+                const cnVal = s.Translation.trim();
+                if (enKey && cnVal) {
+                  if (!chapMap.has(enKey)) chapMap.set(enKey, cnVal);
+                  if (!globalTranslationMap.has(enKey)) globalTranslationMap.set(enKey, cnVal);
+                }
+              }
+            }
+          }
+        }
+
+        const uploadedUrlByZipPath = new Map<string, string>();
+        if (options.preserveTranslationsAndMedia) {
+          for (const asset of Object.values(prevAssets)) {
+            const url = asset.remoteUrl?.trim();
+            if (asset.zipPath && url && /^https?:\/\//i.test(url)) {
+              uploadedUrlByZipPath.set(asset.zipPath.toLowerCase(), url);
+            }
+          }
+        }
+
+        const result = await parseEpubFile(epubBlob, (pct, stage) => {
+          setParseProgress(pct);
+          setParseStage(stage);
+        });
+
+        // Merge preserved metadata if requested
+        const nextMetadata: BookMetadata = { ...result.metadata };
+        if (options.preserveMetadata) {
+          if (prevMetadata.TitleCN.trim()) nextMetadata.TitleCN = prevMetadata.TitleCN;
+          if (prevMetadata.TitleEN.trim()) nextMetadata.TitleEN = prevMetadata.TitleEN;
+          if (prevMetadata.Author.trim()) nextMetadata.Author = prevMetadata.Author;
+          if (prevMetadata.Description.trim()) nextMetadata.Description = prevMetadata.Description;
+          if (prevMetadata.AuthorIntroduction.trim()) {
+            nextMetadata.AuthorIntroduction = prevMetadata.AuthorIntroduction;
+          }
+          if (prevMetadata.Level.trim()) nextMetadata.Level = prevMetadata.Level;
+          if (prevMetadata.Lexile !== null && prevMetadata.Lexile !== undefined) {
+            nextMetadata.Lexile = prevMetadata.Lexile;
+          }
+          if (prevMetadata.BackgroundColor.trim()) {
+            nextMetadata.BackgroundColor = prevMetadata.BackgroundColor;
+          }
+          const validCats = (prevMetadata.Category || []).map((c) => c.trim()).filter(Boolean);
+          if (validCats.length > 0) {
+            nextMetadata.Category = [...prevMetadata.Category];
+          }
+          if (prevMetadata.Cover && /^https?:\/\//i.test(prevMetadata.Cover.trim())) {
+            nextMetadata.Cover = prevMetadata.Cover.trim();
+            if (nextMetadata.CoverAssetId && result.mediaAssets[nextMetadata.CoverAssetId]) {
+              result.mediaAssets[nextMetadata.CoverAssetId] = {
+                ...result.mediaAssets[nextMetadata.CoverAssetId],
+                remoteUrl: nextMetadata.Cover,
+                status: 'uploaded',
+              };
+            }
+          }
+        } else if (nextMetadata.Author.trim() && !nextMetadata.AuthorIntroduction.trim()) {
+          const matchedAuthor = findAuthorProfile(
+            nextMetadata.Author,
+            authorProfilesRef.current
+          );
+          if (matchedAuthor?.authorIntroduction) {
+            nextMetadata.AuthorIntroduction = matchedAuthor.authorIntroduction;
+          }
+        }
+
+        // Restore uploaded media URLs and exact-matched sentence translations if requested
+        let restoredTranslationCount = 0;
+        let restoredMediaUrlCount = 0;
+        if (options.preserveTranslationsAndMedia) {
+          for (const [assetId, asset] of Object.entries(result.mediaAssets)) {
+            const remoteUrl = asset.zipPath
+              ? uploadedUrlByZipPath.get(asset.zipPath.toLowerCase())
+              : undefined;
+            if (remoteUrl) {
+              result.mediaAssets[assetId] = {
+                ...asset,
+                remoteUrl,
+                status: 'uploaded',
+              };
+              restoredMediaUrlCount += 1;
+            }
+          }
+
+          for (const chap of result.chapters) {
+            const chapMap = translationsByChapterHref.get((chap.SourceHref || '').toLowerCase());
+            for (const para of chap.Paragraphs) {
+              if (para.Type === 1) {
+                for (const s of para.Sentences) {
+                  const enKey = s.Text.replace(/\s+/g, ' ').trim();
+                  if (!enKey) continue;
+                  const matchedCn = chapMap?.get(enKey) || globalTranslationMap.get(enKey);
+                  if (matchedCn) {
+                    s.Translation = matchedCn;
+                    restoredTranslationCount += 1;
+                  }
+                }
+              } else if (para.AssetId && result.mediaAssets[para.AssetId]?.remoteUrl) {
+                para.MediaUrl = result.mediaAssets[para.AssetId].remoteUrl!;
+              }
+            }
+          }
+        }
+
+        // Revoke old blob URLs after new extraction succeeds
+        Object.values(prevAssets).forEach((asset) => {
+          if (asset.previewUrl?.startsWith('blob:')) {
+            URL.revokeObjectURL(asset.previewUrl);
+          }
+        });
+
+        const nextStates: Record<string, ChapterTranslationState> = {};
+        for (const chap of result.chapters) {
+          nextStates[chap.id] = computeChapterTranslationState(chap);
+        }
+
+        const postParseJson = projectToTargetJson(
+          nextMetadata,
+          result.chapters,
+          result.mediaAssets
+        );
+        const postParseCheck = validateTargetJson(postParseJson, result.chapters);
+        const combinedWarnings = [...result.warnings];
+        if (
+          postParseCheck.boundaryCheckedCount > 0 &&
+          postParseCheck.boundaryPassedCount < postParseCheck.boundaryCheckedCount
+        ) {
+          combinedWarnings.push(
+            `首尾一致性校验发现 ${
+              postParseCheck.boundaryCheckedCount - postParseCheck.boundaryPassedCount
+            } 个章节的开头或结尾与原 EPUB 不一致，请在「章节管理」或「JSON 预览」中核对`
+          );
+        }
+
+        const now = Date.now();
+        const bookId = activeBookIdRef.current || makeId('book');
+        const existingRec = bookRecordsRef.current.find((r) => r.id === bookId);
+        const stats = computeWorkspaceProgressStats(
+          nextMetadata,
+          result.chapters,
+          result.mediaAssets
+        );
+        const nextStatus = deriveEpubWorkflowStatus({
+          chapters: result.chapters,
+          translationStates: nextStates,
+          stats,
+          currentStep,
+          submitCount: submitCountRef.current,
+          lastSubmittedAt: lastSubmittedAtRef.current,
+          lastEditedAt: now,
+        });
+
+        const updatedRecord: EpubLibraryRecord = {
+          id: bookId,
+          fileName: epubFileName || existingRec?.fileName || 'book.epub',
+          fileSize: activeFileSizeRef.current || epubBlob.size,
+          fileHash: activeFileHashRef.current || existingRec?.fileHash || '',
+          epubBlob,
+          titleDisplay:
+            nextMetadata.TitleCN ||
+            nextMetadata.TitleEN ||
+            epubFileName ||
+            existingRec?.titleDisplay ||
+            '未命名书籍',
+          authorDisplay: nextMetadata.Author || '',
+          chaptersCount: result.chapters.length,
+          totalSentences: stats.totalSentences,
+          translatedSentences: stats.translatedSentences,
+          pendingMediaCount: stats.pendingMediaCount,
+          status: nextStatus,
+          createdAt: existingRec?.createdAt || now,
+          updatedAt: now,
+          lastSubmittedAt: lastSubmittedAtRef.current ?? undefined,
+          submitCount: submitCountRef.current,
+          finalJson: postParseJson,
+          metadata: nextMetadata,
+          chapters: result.chapters,
+          translationStates: nextStates,
+        };
+
+        await saveBookRecord(updatedRecord);
+        const refreshedBooks = await listBookRecords();
+        setBookRecords(refreshedBooks);
+
+        // Stay on the same chapter (matching SourceHref or index) for instant visual comparison
+        const matchedChapter =
+          (prevActiveSourceHref
+            ? result.chapters.find((c) => c.SourceHref === prevActiveSourceHref)
+            : undefined) ||
+          result.chapters[Math.min(Math.max(0, prevActiveIndex), result.chapters.length - 1)] ||
+          result.chapters[0] ||
+          null;
+
+        setActiveBookId(bookId);
+        setMetadata(nextMetadata);
+        setChapters(result.chapters);
+        setActiveChapterId(matchedChapter?.id || null);
+        setMediaAssets(result.mediaAssets);
+        setTranslationStates(nextStates);
+        setParseWarnings(combinedWarnings);
+        setLastExtractedAt(now);
+        setLastEditedAt(now);
+        setIsReparseModalOpen(false);
+
+        const totalParas = result.chapters.reduce((acc, c) => acc + c.Paragraphs.length, 0);
+        const preserveSummary = options.preserveTranslationsAndMedia
+          ? `；已继承译文 ${restoredTranslationCount} 句、已上传图链 ${restoredMediaUrlCount} 项`
+          : '';
+        appendLog(
+          postParseCheck.boundaryPassedCount === postParseCheck.boundaryCheckedCount
+            ? 'success'
+            : 'warning',
+          '重新提取 EPUB',
+          `已从原文件重新提取「${updatedRecord.fileName}」：共 ${result.chapters.length} 章、${totalParas} 段${preserveSummary}`
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '重新提取 EPUB 失败';
+        setParseError(msg);
+        appendLog('error', '重新提取 EPUB', msg);
+      } finally {
+        setIsReparsing(false);
+        setIsParsing(false);
+      }
+    },
+    [epubBlob, epubFileName, activeChapterId, currentStep, appendLog]
   );
 
   // Upload & Duplicate check
@@ -2027,8 +2447,17 @@ export default function App() {
           ...computeChapterTranslationState(targetChap, prev[chapterId]),
           status: 'translating',
           error: undefined,
+          activeTier: 1,
+          activeRetryCount: 0,
+          lastFailureDetail: undefined,
         },
       }));
+
+      const currentBookTitle =
+        metadataRef.current.TitleCN ||
+        metadataRef.current.TitleEN ||
+        epubFileName ||
+        '当前书籍';
 
       try {
         const translatedChapter = await translateChapterWithLlm(
@@ -2054,6 +2483,31 @@ export default function App() {
             titleCN: metadataRef.current.TitleCN,
             titleEN: metadataRef.current.TitleEN,
             author: metadataRef.current.Author,
+          },
+          (attemptEvent) => {
+            recordTranslationAttemptEvent(
+              currentBookTitle,
+              chapterId,
+              targetChap.Name || '未命名章节',
+              attemptEvent
+            );
+            if (!chaptersRef.current.some((c) => c.id === chapterId)) return;
+            setTranslationStates((prev) => {
+              const curr = prev[chapterId];
+              if (!curr) return prev;
+              return {
+                ...prev,
+                [chapterId]: {
+                  ...curr,
+                  activeTier: attemptEvent.willDegradeToTier || attemptEvent.tier,
+                  activeRetryCount: attemptEvent.ok
+                    ? 0
+                    : attemptEvent.willDegradeToTier
+                      ? 0
+                      : Math.min(attemptEvent.attemptIndex, attemptEvent.maxAttemptsInTier - 1),
+                },
+              };
+            });
           }
         );
 
@@ -2070,6 +2524,9 @@ export default function App() {
             ...computeChapterTranslationState(translatedChapter, prev[chapterId]),
             status: 'completed',
             error: undefined,
+            activeTier: undefined,
+            activeRetryCount: undefined,
+            lastFailureDetail: undefined,
             updatedAt: Date.now(),
           },
         }));
@@ -2090,6 +2547,8 @@ export default function App() {
                 ...computeChapterTranslationState(latestChap, prev[chapterId]),
                 status: 'cancelled',
                 error: '翻译任务已取消',
+                activeTier: undefined,
+                activeRetryCount: undefined,
               },
             }));
           }
@@ -2098,6 +2557,18 @@ export default function App() {
         }
 
         const errMsg = err instanceof Error ? err.message : '翻译请求失败';
+        const failureDetail =
+          err instanceof TranslationStopError
+            ? {
+                tier: err.tier,
+                batchSentenceCount: err.batchSentenceCount,
+                category: err.category,
+                errorMessage: err.message,
+                requestInput: err.requestInput,
+                rawOutput: err.rawOutput,
+                timestamp: Date.now(),
+              }
+            : undefined;
         const latestChap = chaptersRef.current.find((c) => c.id === chapterId);
         if (latestChap) {
           setTranslationStates((prev) => ({
@@ -2106,6 +2577,9 @@ export default function App() {
               ...computeChapterTranslationState(latestChap, prev[chapterId]),
               status: 'failed',
               error: errMsg,
+              activeTier: undefined,
+              activeRetryCount: undefined,
+              lastFailureDetail: failureDetail,
               updatedAt: Date.now(),
             },
           }));
@@ -2117,7 +2591,7 @@ export default function App() {
         setActiveTranslatingChapterId((curr) => (curr === chapterId ? null : curr));
       }
     },
-    [appendLog]
+    [appendLog, epubFileName, recordTranslationAttemptEvent]
   );
 
   // Queue translation (Start / Continue from failed or pending / Skip failed and continue)
@@ -2260,9 +2734,24 @@ export default function App() {
 
       try {
         const isCover = Boolean(asset.isCover || metadataRef.current.CoverAssetId === assetId);
-        const url = await uploadImageAsset(asset, uploadConfig, { isCover });
+        let compressionInfo: WebpCompressionResult | null = null;
+        const url = await uploadImageAsset(asset, uploadConfig, {
+          isCover,
+          onCompressed: (info) => {
+            compressionInfo = info;
+          },
+        });
         applyUploadedUrlToState(assetId, url);
-        appendLog('success', '图片上传', `图片「${asset.fileName}」上传成功：${url}`);
+        const compressedResult = compressionInfo as WebpCompressionResult | null;
+        const savingsNote =
+          compressedResult && compressedResult.compressed
+            ? `（已转 WebP：${formatCompressionSavings(compressedResult)}）`
+            : '';
+        appendLog(
+          'success',
+          '图片上传',
+          `图片「${asset.fileName}」${savingsNote}上传成功：${url}`
+        );
       } catch (err) {
         const msg = err instanceof Error ? err.message : '图片上传失败';
         setMediaAssets((prev) => ({
@@ -2811,6 +3300,14 @@ export default function App() {
                 titleCN: snap.meta.TitleCN,
                 titleEN: snap.meta.TitleEN,
                 author: snap.meta.Author,
+              },
+              (attemptEvent) => {
+                recordTranslationAttemptEvent(
+                  snap.record.titleDisplay || snap.record.fileName || '书库书籍',
+                  nextChap.id,
+                  nextChap.Name || '未命名章节',
+                  attemptEvent
+                );
               }
             );
 
@@ -2856,6 +3353,7 @@ export default function App() {
                 ),
                 status: 'completed',
                 error: undefined,
+                lastFailureDetail: undefined,
                 updatedAt: Date.now(),
               },
             };
@@ -2912,12 +3410,25 @@ export default function App() {
             }
 
             const errMsg = err instanceof Error ? err.message : '翻译请求失败';
+            const failureDetail =
+              err instanceof TranslationStopError
+                ? {
+                    tier: err.tier,
+                    batchSentenceCount: err.batchSentenceCount,
+                    category: err.category,
+                    errorMessage: err.message,
+                    requestInput: err.requestInput,
+                    rawOutput: err.rawOutput,
+                    timestamp: Date.now(),
+                  }
+                : undefined;
             const failStates = { ...latestSnap.states };
             if (latestChap) {
               failStates[nextChap.id] = {
                 ...computeChapterTranslationState(latestChap, failStates[nextChap.id]),
                 status: 'failed',
                 error: errMsg,
+                lastFailureDetail: failureDetail,
                 updatedAt: Date.now(),
               };
             }
@@ -2966,7 +3477,12 @@ export default function App() {
         }
       }
     },
-    [appendLog, commitBookRecordUpdate, mergeTranslatedChapterIntoWorkspace]
+    [
+      appendLog,
+      commitBookRecordUpdate,
+      mergeTranslatedChapterIntoWorkspace,
+      recordTranslationAttemptEvent,
+    ]
   );
 
   const handleStartMultiBookQueue = useCallback(
@@ -3240,14 +3756,171 @@ export default function App() {
     [handleUpdateChapter]
   );
 
-  // Final Submit + Automatic Local Library Completion & Archive (EPUB + JSON)
+  // Final Submit: Auto-upload pending local images first -> log success -> submit JSON & archive
   const handleSubmitFinalJson = useCallback(async () => {
     if (!jsonValidation.valid) return;
     setIsSubmitting(true);
     setSubmitResult(null);
+    setSubmitStageText(null);
 
     try {
-      const res = await submitBookJson(targetJson, submitConfig);
+      let workingMetadata: BookMetadata = { ...metadataRef.current };
+      let workingChapters: WorkspaceChapter[] = chaptersRef.current.map((c) => ({
+        ...c,
+        Paragraphs: c.Paragraphs.map((p) => ({ ...p })),
+      }));
+      const workingAssets: Record<string, MediaAssetRecord> = { ...mediaAssetsRef.current };
+
+      const pendingUploadQueue: { assetId: string; isCover: boolean }[] = [];
+      const seenAssetIds = new Set<string>();
+      const enqueueIfNeeded = (
+        assetId: string | undefined,
+        currentUrl: string | undefined,
+        isCover: boolean
+      ) => {
+        if (!assetId || seenAssetIds.has(assetId)) return;
+        if (currentUrl && /^https?:\/\//i.test(currentUrl.trim())) return;
+        const asset = workingAssets[assetId];
+        if (!asset) return;
+        if (asset.remoteUrl && /^https?:\/\//i.test(asset.remoteUrl.trim())) return;
+        if (asset.status === 'pending' || asset.status === 'error') {
+          seenAssetIds.add(assetId);
+          pendingUploadQueue.push({ assetId, isCover });
+        }
+      };
+
+      enqueueIfNeeded(workingMetadata.CoverAssetId, workingMetadata.Cover, true);
+      for (const chap of workingChapters) {
+        for (const p of chap.Paragraphs) {
+          if (p.Type === 2) {
+            enqueueIfNeeded(p.AssetId, p.MediaUrl, false);
+          }
+        }
+      }
+
+      let uploadedCount = 0;
+
+      if (pendingUploadQueue.length > 0) {
+        const needsGeneralEndpoint = pendingUploadQueue.some((item) => !item.isCover);
+        const needsCoverEndpoint = pendingUploadQueue.some((item) => item.isCover);
+        if (
+          (needsGeneralEndpoint && !uploadConfig.endpointUrl.trim()) ||
+          (needsCoverEndpoint &&
+            !uploadConfig.coverEndpointUrl?.trim() &&
+            !uploadConfig.endpointUrl.trim())
+        ) {
+          throw new Error(
+            `存在 ${pendingUploadQueue.length} 张待上传本地图片，请先在「04 图片上传」配置图床上传接口 URL`
+          );
+        }
+
+        const failedItems: { fileName: string; error: string }[] = [];
+        let totalOriginalBytes = 0;
+        let totalFinalBytes = 0;
+        let webpConvertedCount = 0;
+
+        for (let i = 0; i < pendingUploadQueue.length; i++) {
+          const { assetId, isCover } = pendingUploadQueue[i];
+          const asset = workingAssets[assetId];
+          if (!asset) continue;
+
+          setSubmitStageText(
+            `正在${uploadConfig.compressToWebp !== false ? '压缩并' : ''}上传图片 (${i + 1}/${pendingUploadQueue.length})：${asset.fileName}`
+          );
+          setMediaAssets((prev) => ({
+            ...prev,
+            [assetId]: { ...(prev[assetId] || asset), status: 'uploading', error: undefined },
+          }));
+
+          try {
+            let compressionInfo: WebpCompressionResult | null = null;
+            const remoteUrl = await uploadImageAsset(asset, uploadConfig, {
+              isCover,
+              onCompressed: (info) => {
+                compressionInfo = info;
+              },
+            });
+            applyUploadedUrlToState(assetId, remoteUrl);
+
+            workingAssets[assetId] = {
+              ...asset,
+              remoteUrl,
+              status: 'uploaded',
+              error: undefined,
+            };
+            if (workingMetadata.CoverAssetId === assetId) {
+              workingMetadata = { ...workingMetadata, Cover: remoteUrl };
+            }
+            workingChapters = workingChapters.map((chap) => ({
+              ...chap,
+              Paragraphs: chap.Paragraphs.map((p) =>
+                p.AssetId === assetId ? { ...p, MediaUrl: remoteUrl } : p
+              ),
+            }));
+
+            uploadedCount += 1;
+            const compressedResult = compressionInfo as WebpCompressionResult | null;
+            if (compressedResult) {
+              totalOriginalBytes += compressedResult.originalSize;
+              totalFinalBytes += compressedResult.finalSize;
+              if (compressedResult.compressed) webpConvertedCount += 1;
+            }
+            const savingsNote =
+              compressedResult && compressedResult.compressed
+                ? `（已转 WebP：${formatCompressionSavings(compressedResult)}）`
+                : '';
+            appendLog(
+              'success',
+              '图片上传',
+              `图片「${asset.fileName}」${savingsNote}上传成功：${remoteUrl}`
+            );
+          } catch (uploadErr) {
+            const errMsg = uploadErr instanceof Error ? uploadErr.message : '图片上传失败';
+            workingAssets[assetId] = { ...asset, status: 'error', error: errMsg };
+            setMediaAssets((prev) => ({
+              ...prev,
+              [assetId]: { ...(prev[assetId] || asset), status: 'error', error: errMsg },
+            }));
+            failedItems.push({ fileName: asset.fileName, error: errMsg });
+            appendLog('error', '图片上传', `图片「${asset.fileName}」上传失败：${errMsg}`);
+          }
+        }
+
+        if (failedItems.length > 0) {
+          const firstFailed = failedItems[0];
+          const summaryMsg = `图片上传未全部成功（成功 ${uploadedCount} 张，失败 ${failedItems.length} 张；如「${firstFailed.fileName}」：${firstFailed.error}），已中止本次数据提交。已传成功的图片已保留，点击重试将仅补传失败图片。`;
+          setSubmitResult({
+            ok: false,
+            message: summaryMsg,
+            submittedAt: Date.now(),
+          });
+          appendLog('error', '图片上传', summaryMsg);
+          return;
+        }
+
+        const totalSavingsSummary =
+          webpConvertedCount > 0 && totalOriginalBytes > 0
+            ? `，其中 ${webpConvertedCount} 张已转 WebP（总计 ${Math.round(totalOriginalBytes / 1024)} KB → ${Math.round(totalFinalBytes / 1024)} KB，节省 ${Math.max(0, Math.round(((totalOriginalBytes - totalFinalBytes) / totalOriginalBytes) * 100))}%）`
+            : '';
+        appendLog(
+          'success',
+          '图片上传成功',
+          `图片上传成功（共 ${uploadedCount} 张全部上传完成${totalSavingsSummary}），接着自动提交结构化 JSON 数据`
+        );
+      }
+
+      setSubmitStageText(
+        uploadedCount > 0
+          ? `图片上传成功（${uploadedCount} 张），正在提交完整 JSON...`
+          : '正在提交完整 JSON...'
+      );
+
+      const finalTargetJson = projectToTargetJson(
+        workingMetadata,
+        workingChapters,
+        workingAssets
+      );
+      const res = await submitBookJson(finalTargetJson, submitConfig);
       const now = Date.now();
       const nextSubmitCount = (submitCountRef.current || 0) + 1;
       const bookId = activeBookIdRef.current || makeId('book');
@@ -3256,20 +3929,25 @@ export default function App() {
         activeFileHashRef.current ||
         existingRec?.fileHash ||
         (epubBlob ? await computeEpubFileHash(epubBlob) : '');
-      const stats = computeWorkspaceProgressStats(metadata, chapters, mediaAssets);
+      const stats = computeWorkspaceProgressStats(
+        workingMetadata,
+        workingChapters,
+        workingAssets
+      );
 
       const completedRecord: EpubLibraryRecord = {
         id: bookId,
         fileName:
           epubFileName ||
           existingRec?.fileName ||
-          `${targetJson.TitleEN || targetJson.TitleCN || 'book'}.epub`,
+          `${finalTargetJson.TitleEN || finalTargetJson.TitleCN || 'book'}.epub`,
         fileSize: activeFileSizeRef.current || epubBlob?.size || existingRec?.fileSize || 0,
         fileHash,
         epubBlob: epubBlob || existingRec?.epubBlob,
-        titleDisplay: targetJson.TitleCN || targetJson.TitleEN || epubFileName || '未命名书籍',
-        authorDisplay: targetJson.Author || '',
-        chaptersCount: targetJson.Chapters.length,
+        titleDisplay:
+          finalTargetJson.TitleCN || finalTargetJson.TitleEN || epubFileName || '未命名书籍',
+        authorDisplay: finalTargetJson.Author || '',
+        chaptersCount: finalTargetJson.Chapters.length,
         totalSentences: stats.totalSentences,
         translatedSentences: stats.translatedSentences,
         pendingMediaCount: stats.pendingMediaCount,
@@ -3280,10 +3958,10 @@ export default function App() {
         submitCount: nextSubmitCount,
         submitUrl: submitConfig.endpointUrl,
         submitResponsePreview: res.responseText.slice(0, 500),
-        finalJson: targetJson,
-        metadata,
-        chapters,
-        translationStates,
+        finalJson: finalTargetJson,
+        metadata: workingMetadata,
+        chapters: workingChapters,
+        translationStates: translationStatesRef.current,
       };
 
       await saveBookRecord(completedRecord);
@@ -3297,17 +3975,17 @@ export default function App() {
         epubBlob: completedRecord.epubBlob,
         titleDisplay: completedRecord.titleDisplay,
         chaptersCount: completedRecord.chaptersCount,
-        finalJson: targetJson,
+        finalJson: finalTargetJson,
         submitUrl: submitConfig.endpointUrl,
         submitResponsePreview: res.responseText.slice(0, 500),
-        metadata,
-        chapters,
-        translationStates,
+        metadata: workingMetadata,
+        chapters: workingChapters,
+        translationStates: translationStatesRef.current,
       };
       await saveArchiveRecord(archiveRecord).catch(() => {});
 
-      if (metadata.Author.trim() && metadata.AuthorIntroduction.trim()) {
-        handleSaveAuthorProfile(metadata.Author, metadata.AuthorIntroduction);
+      if (workingMetadata.Author.trim() && workingMetadata.AuthorIntroduction.trim()) {
+        handleSaveAuthorProfile(workingMetadata.Author, workingMetadata.AuthorIntroduction);
       }
 
       setActiveBookId(bookId);
@@ -3319,7 +3997,10 @@ export default function App() {
       setSubmitResult({
         ok: true,
         status: res.status,
-        message: `第 ${nextSubmitCount} 次提交成功，流程状态已标记为「已完结」（仍可随时返回修改并再次提交）`,
+        message:
+          uploadedCount > 0
+            ? `已自动上传 ${uploadedCount} 张图片并完成第 ${nextSubmitCount} 次数据提交，流程状态已标记为「已完结」`
+            : `第 ${nextSubmitCount} 次提交成功，流程状态已标记为「已完结」（仍可随时返回修改并再次提交）`,
         responseBody: res.responseText,
         submittedAt: now,
         archivedId: bookId,
@@ -3327,7 +4008,7 @@ export default function App() {
       appendLog(
         'success',
         '内容提交',
-        `完整 JSON 第 ${nextSubmitCount} 次提交成功 (HTTP ${res.status})，书籍已标记为「已完结」`
+        `${uploadedCount > 0 ? `图片全部上传成功 (${uploadedCount} 张) 后，` : ''}完整 JSON 第 ${nextSubmitCount} 次提交成功 (HTTP ${res.status})，书籍已标记为「已完结」`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : '提交失败';
@@ -3339,17 +4020,16 @@ export default function App() {
       appendLog('error', '内容提交', msg);
     } finally {
       setIsSubmitting(false);
+      setSubmitStageText(null);
     }
   }, [
     jsonValidation.valid,
-    targetJson,
+    uploadConfig,
     submitConfig,
     epubFileName,
     epubBlob,
-    metadata,
-    chapters,
-    mediaAssets,
-    translationStates,
+    applyUploadedUrlToState,
+    handleSaveAuthorProfile,
     appendLog,
   ]);
 
@@ -3362,7 +4042,7 @@ export default function App() {
     a.href = url;
     a.download = `${baseName.replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, []);
 
   const downloadBlobFile = useCallback((blob: Blob, fileName: string) => {
@@ -3371,7 +4051,7 @@ export default function App() {
     a.href = url;
     a.download = fileName || 'book.epub';
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, []);
 
   // Reload EPUB library record back into active workspace for continuing or post-completion re-editing
@@ -3413,7 +4093,7 @@ export default function App() {
           ? Math.trunc(recLexile)
           : typeof recLexile === 'string' && /^-?\d+$/.test(recLexile.trim())
             ? parseInt(recLexile.trim(), 10)
-            : null;
+            : 0;
       if (restoredMeta.Author.trim()) {
         if (!restoredMeta.AuthorIntroduction.trim()) {
           const matchedAuthor = findAuthorProfile(restoredMeta.Author, authorProfilesRef.current);
@@ -3666,6 +4346,22 @@ export default function App() {
               <History className="w-3.5 h-3.5" />
               操作日志 ({logs.length})
             </button>
+            {epubBlob && (
+              <button
+                type="button"
+                disabled={isReparsing || isParsing}
+                onClick={() => setIsReparseModalOpen(true)}
+                title="直接使用本地保存的原 EPUB 文件按最新规则重新提取章节与段落"
+                className="inline-flex items-center gap-1 text-[#1E3A8A] hover:underline font-medium disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+              >
+                {isReparsing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                {isReparsing ? '正在重新提取...' : '重新提取 EPUB'}
+              </button>
+            )}
             {(chapters.length > 0 || epubFileName) && (
               <button
                 type="button"
@@ -3685,7 +4381,6 @@ export default function App() {
         {currentStep === 'upload' && (
           <StepUploadMetadata
             epubFileName={epubFileName}
-            hasOriginalEpub={Boolean(epubBlob)}
             isParsing={isParsing}
             parseProgress={parseProgress}
             parseStage={parseStage}
@@ -3774,6 +4469,9 @@ export default function App() {
             onCancelSingleBookInQueue={handleCancelSingleBookInQueue}
             onRetrySingleBookInQueue={handleRetrySingleBookInQueue}
             onLoadBookRecord={handleLoadBookRecord}
+            translationDiagnostics={translationDiagnostics}
+            onResetTranslationDiagnostics={handleResetTranslationDiagnostics}
+            onClearTranslationErrors={handleClearTranslationErrors}
             onPrevStep={() => handleNavigateToStep('chapters')}
             onNextStep={() => handleNavigateToStep('media')}
           />
@@ -3838,6 +4536,12 @@ export default function App() {
             validation={jsonValidation}
             submitConfig={submitConfig}
             isSubmitting={isSubmitting}
+            submitStageText={submitStageText}
+            pendingImageCount={pendingSubmitImageCount}
+            hasUploadEndpoint={Boolean(
+              uploadConfig.endpointUrl.trim() || uploadConfig.coverEndpointUrl?.trim()
+            )}
+            compressToWebp={uploadConfig.compressToWebp !== false}
             submitResult={submitResult}
             hasOriginalEpub={Boolean(epubBlob)}
             activeWorkflowStatus={activeWorkflowStatus}
@@ -3851,6 +4555,7 @@ export default function App() {
             onDownloadCurrentEpub={() => {
               if (epubBlob) downloadBlobFile(epubBlob, epubFileName || 'book.epub');
             }}
+            onGoToMediaStep={() => handleNavigateToStep('media')}
             onGoToArchives={() => handleNavigateToStep('upload')}
             onPrevStep={() => handleNavigateToStep('preview')}
           />
@@ -3900,6 +4605,30 @@ export default function App() {
         snapshot={undoSnapshot}
         onUndo={handleUndoDelete}
         onDismiss={() => setUndoSnapshot(null)}
+      />
+
+      <ReparseEpubModal
+        isOpen={isReparseModalOpen}
+        fileName={epubFileName || metadata.TitleEN || metadata.TitleCN || '当前书籍'}
+        currentChapterCount={chapters.length}
+        translatedSentenceCount={chapters.reduce(
+          (sum, c) =>
+            sum +
+            c.Paragraphs.reduce(
+              (pSum, p) =>
+                pSum +
+                (p.Type === 1
+                  ? p.Sentences.filter((s) => s.Translation.trim().length > 0).length
+                  : 0),
+              0
+            ),
+          0
+        )}
+        isReparsing={isReparsing}
+        onConfirm={(opts) => {
+          void handleConfirmReparseEpub(opts);
+        }}
+        onCancel={() => setIsReparseModalOpen(false)}
       />
 
       <OperationLogsDrawer

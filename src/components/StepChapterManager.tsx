@@ -16,6 +16,7 @@ import {
   Trash2,
   Upload,
   Video,
+  ZoomIn,
 } from 'lucide-react';
 import {
   ChapterTranslationState,
@@ -26,6 +27,7 @@ import {
 } from '../types/epub';
 import { ChapterBoundaryCheckResult, countChapterWords } from '../utils/jsonTransform';
 import { buildSentencesPreservingTranslations } from '../utils/sentenceSplitter';
+import { LightboxImageItem, useImageLightbox } from './ImageLightbox';
 
 interface StepChapterManagerProps {
   chapters: WorkspaceChapter[];
@@ -79,10 +81,35 @@ export const StepChapterManager: React.FC<StepChapterManagerProps> = ({
     paragraphId: string;
   } | null>(null);
 
+  const { openGallery } = useImageLightbox();
+
   const activeChapter = useMemo(
     () => chapters.find((c) => c.id === activeChapterId) || chapters[0] || null,
     [chapters, activeChapterId]
   );
+
+  const chapterImageGallery = useMemo<
+    { paragraphId: string; item: LightboxImageItem }[]
+  >(() => {
+    if (!activeChapter) return [];
+    const result: { paragraphId: string; item: LightboxImageItem }[] = [];
+    activeChapter.Paragraphs.forEach((p, idx) => {
+      if (p.Type !== 2) return;
+      const asset = p.AssetId ? mediaAssets[p.AssetId] : undefined;
+      const src = asset?.previewUrl || p.MediaUrl;
+      if (!src) return;
+      result.push({
+        paragraphId: p.id,
+        item: {
+          src,
+          title: `${activeChapter.Name} · 第 ${idx + 1} 段插图`,
+          subtitle: asset?.fileName,
+          fileSizeBytes: asset?.size,
+        },
+      });
+    });
+    return result;
+  }, [activeChapter, mediaAssets]);
 
   const boundaryByChapterId = useMemo(() => {
     const map = new Map<string, ChapterBoundaryCheckResult>();
@@ -768,20 +795,40 @@ export const StepChapterManager: React.FC<StepChapterManagerProps> = ({
                             </>
                           ) : (
                             <div className="flex flex-col sm:flex-row gap-4 items-start">
-                              {para.Type === 2 && (
-                                <div className="w-28 h-24 rounded border border-[#D6CEBE] bg-[#F4F0E8] overflow-hidden flex items-center justify-center shrink-0">
-                                  {displayMediaUrl ? (
+                              {para.Type === 2 &&
+                                (displayMediaUrl ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const idx = chapterImageGallery.findIndex(
+                                        (entry) => entry.paragraphId === para.id
+                                      );
+                                      if (idx >= 0) {
+                                        openGallery(
+                                          chapterImageGallery.map((entry) => entry.item),
+                                          idx
+                                        );
+                                      }
+                                    }}
+                                    title="点击查看大图"
+                                    aria-label={`点击放大查看第 ${pIdx + 1} 段图片`}
+                                    className="group relative w-28 h-24 rounded border border-[#D6CEBE] bg-[#F4F0E8] overflow-hidden flex items-center justify-center shrink-0 cursor-zoom-in focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A8A]"
+                                  >
                                     <img
                                       src={displayMediaUrl}
                                       alt="章节图片预览"
                                       referrerPolicy="no-referrer"
-                                      className="w-full h-full object-contain"
+                                      className="w-full h-full object-contain transition-transform duration-150 group-hover:scale-105"
                                     />
-                                  ) : (
+                                    <span className="pointer-events-none absolute inset-0 bg-[#1C1917]/0 group-hover:bg-[#1C1917]/25 transition-colors flex items-center justify-center">
+                                      <ZoomIn className="w-5 h-5 text-white opacity-0 group-hover:opacity-100 transition-opacity drop-shadow" />
+                                    </span>
+                                  </button>
+                                ) : (
+                                  <div className="w-28 h-24 rounded border border-[#D6CEBE] bg-[#F4F0E8] overflow-hidden flex items-center justify-center shrink-0">
                                     <ImageIcon className="w-6 h-6 text-[#A8A29E]" />
-                                  )}
-                                </div>
-                              )}
+                                  </div>
+                                ))}
                               {para.Type === 3 && (
                                 <div className="w-12 h-12 rounded border border-[#D6CEBE] bg-[#F4F0E8] flex items-center justify-center shrink-0 text-[#57534E]">
                                   <Music className="w-5 h-5" />

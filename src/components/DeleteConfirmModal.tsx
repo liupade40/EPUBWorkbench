@@ -1,6 +1,7 @@
 import React from 'react';
-import { AlertTriangle, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Trash2, X, ZoomIn } from 'lucide-react';
 import { PendingDeleteAction, WorkspaceChapter } from '../types/epub';
+import { LightboxImageItem, useImageLightbox } from './ImageLightbox';
 
 interface DeleteConfirmModalProps {
   pendingAction: PendingDeleteAction | null;
@@ -24,6 +25,7 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
   onConfirm,
   onCancel,
 }) => {
+  const { openImage, openGallery } = useImageLightbox();
   if (!pendingAction) return null;
 
   let title = '确认执行删除操作？';
@@ -82,14 +84,32 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
   } else if (pendingAction.kind === 'media_cover') {
     title = '确认移除书籍封面图片？';
     if (pendingAction.previewUrl) {
+      const coverUrl = pendingAction.previewUrl;
       previewBlock = (
         <div className="flex items-center gap-3 p-2.5 rounded-md border border-[#E5DFD3] bg-[#FBF9F5]">
-          <img
-            src={pendingAction.previewUrl}
-            alt="待移除封面预览"
-            referrerPolicy="no-referrer"
-            className="w-12 h-16 object-cover rounded border border-[#D6CEBE] shrink-0"
-          />
+          <button
+            type="button"
+            onClick={() =>
+              openImage({
+                src: coverUrl,
+                title: '书籍封面 (Cover)',
+                subtitle: pendingAction.sourceLabel,
+              })
+            }
+            title="点击查看大图"
+            aria-label="点击放大查看待移除封面"
+            className="group relative w-12 h-16 rounded border border-[#D6CEBE] overflow-hidden shrink-0 cursor-zoom-in"
+          >
+            <img
+              src={coverUrl}
+              alt="待移除封面预览"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
+            <span className="pointer-events-none absolute inset-0 bg-[#1C1917]/0 group-hover:bg-[#1C1917]/30 transition-colors flex items-center justify-center">
+              <ZoomIn className="w-3.5 h-3.5 text-white opacity-0 group-hover:opacity-100 transition-opacity" />
+            </span>
+          </button>
           <div className="text-xs text-[#44403C] min-w-0">
             <div className="font-medium text-[#1C1917]">书籍封面 (Cover)</div>
             <div className="text-[#78716C] truncate">{pendingAction.sourceLabel}</div>
@@ -105,15 +125,32 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
     ];
   } else if (pendingAction.kind === 'media_paragraph') {
     title = '确认删除图片及对应的 JSON 段落？';
+    const paraPreviewUrl = pendingAction.previewUrl;
     previewBlock = (
       <div className="flex items-center gap-3 p-2.5 rounded-md border border-[#E5DFD3] bg-[#FBF9F5]">
-        {pendingAction.previewUrl && (
-          <img
-            src={pendingAction.previewUrl}
-            alt="待删除图片预览"
-            referrerPolicy="no-referrer"
-            className="w-14 h-14 object-contain rounded border border-[#D6CEBE] bg-white shrink-0"
-          />
+        {paraPreviewUrl && (
+          <button
+            type="button"
+            onClick={() =>
+              openImage({
+                src: paraPreviewUrl,
+                title: pendingAction.label,
+              })
+            }
+            title="点击查看大图"
+            aria-label={`点击放大查看：${pendingAction.label}`}
+            className="group relative w-14 h-14 rounded border border-[#D6CEBE] bg-white overflow-hidden shrink-0 cursor-zoom-in"
+          >
+            <img
+              src={paraPreviewUrl}
+              alt="待删除图片预览"
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-contain"
+            />
+            <span className="pointer-events-none absolute inset-0 bg-[#1C1917]/0 group-hover:bg-[#1C1917]/30 transition-colors flex items-center justify-center">
+              <ZoomIn className="w-3.5 h-3.5 text-white opacity-0 group-hover:opacity-100 transition-opacity" />
+            </span>
+          </button>
         )}
         <div className="text-xs text-[#44403C] min-w-0">
           <div className="font-medium text-[#1C1917] break-words">{pendingAction.label}</div>
@@ -130,17 +167,59 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
     const totalSelected =
       (pendingAction.includeCover ? 1 : 0) + pendingAction.paragraphTargets.length;
     title = `确认批量删除选中的 ${totalSelected} 项图片？`;
+    const batchGallery: Array<{ key: string; item: LightboxImageItem }> = [];
+    if (pendingAction.includeCover && pendingAction.coverPreviewUrl) {
+      batchGallery.push({
+        key: '__cover__',
+        item: {
+          src: pendingAction.coverPreviewUrl,
+          title: '书籍封面 (Cover)',
+          subtitle: pendingAction.coverLabel,
+        },
+      });
+    }
+    pendingAction.paragraphTargets.forEach((t, idx) => {
+      if (t.previewUrl) {
+        batchGallery.push({
+          key: `${t.chapterId}_${t.paragraphId}_${idx}`,
+          item: {
+            src: t.previewUrl,
+            title: t.label,
+          },
+        });
+      }
+    });
+    const openBatchThumb = (key: string) => {
+      const idx = batchGallery.findIndex((g) => g.key === key);
+      if (idx >= 0) {
+        openGallery(
+          batchGallery.map((g) => g.item),
+          idx
+        );
+      }
+    };
     previewBlock = (
       <div className="max-h-40 overflow-y-auto border border-[#E5DFD3] rounded-md bg-[#FBF9F5] p-2.5 space-y-2 text-xs text-[#1C1917]">
         {pendingAction.includeCover && (
           <div className="flex items-center gap-2.5">
             {pendingAction.coverPreviewUrl && (
-              <img
-                src={pendingAction.coverPreviewUrl}
-                alt="封面预览"
-                referrerPolicy="no-referrer"
-                className="w-9 h-9 object-cover rounded border border-[#D6CEBE] bg-white shrink-0"
-              />
+              <button
+                type="button"
+                onClick={() => openBatchThumb('__cover__')}
+                title="点击查看大图"
+                aria-label="点击放大查看封面预览"
+                className="group relative w-9 h-9 rounded border border-[#D6CEBE] bg-white overflow-hidden shrink-0 cursor-zoom-in"
+              >
+                <img
+                  src={pendingAction.coverPreviewUrl}
+                  alt="封面预览"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+                <span className="pointer-events-none absolute inset-0 bg-[#1C1917]/0 group-hover:bg-[#1C1917]/30 transition-colors flex items-center justify-center">
+                  <ZoomIn className="w-3 h-3 text-white opacity-0 group-hover:opacity-100 transition-opacity" />
+                </span>
+              </button>
             )}
             <div className="min-w-0 truncate">
               <span className="font-medium">书籍封面 (Cover)</span>
@@ -150,19 +229,33 @@ export const DeleteConfirmModal: React.FC<DeleteConfirmModalProps> = ({
             </div>
           </div>
         )}
-        {pendingAction.paragraphTargets.map((item, idx) => (
-          <div key={`${item.chapterId}_${item.paragraphId}_${idx}`} className="flex items-center gap-2.5">
-            {item.previewUrl && (
-              <img
-                src={item.previewUrl}
-                alt={item.label}
-                referrerPolicy="no-referrer"
-                className="w-9 h-9 object-contain rounded border border-[#D6CEBE] bg-white shrink-0"
-              />
-            )}
-            <div className="min-w-0 truncate">{item.label}</div>
-          </div>
-        ))}
+        {pendingAction.paragraphTargets.map((item, idx) => {
+          const thumbKey = `${item.chapterId}_${item.paragraphId}_${idx}`;
+          return (
+            <div key={thumbKey} className="flex items-center gap-2.5">
+              {item.previewUrl && (
+                <button
+                  type="button"
+                  onClick={() => openBatchThumb(thumbKey)}
+                  title="点击查看大图"
+                  aria-label={`点击放大查看：${item.label}`}
+                  className="group relative w-9 h-9 rounded border border-[#D6CEBE] bg-white overflow-hidden shrink-0 cursor-zoom-in"
+                >
+                  <img
+                    src={item.previewUrl}
+                    alt={item.label}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-contain"
+                  />
+                  <span className="pointer-events-none absolute inset-0 bg-[#1C1917]/0 group-hover:bg-[#1C1917]/30 transition-colors flex items-center justify-center">
+                    <ZoomIn className="w-3 h-3 text-white opacity-0 group-hover:opacity-100 transition-opacity" />
+                  </span>
+                </button>
+              )}
+              <div className="min-w-0 truncate">{item.label}</div>
+            </div>
+          );
+        })}
       </div>
     );
     impacts = [

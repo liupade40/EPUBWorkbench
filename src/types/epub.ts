@@ -23,7 +23,7 @@ export interface TargetBookJson {
   Description: string;
   Cover: string;
   Level: string;
-  Lexile: number | null;
+  Lexile: number;
   AuthorIntroduction: string;
   BackgroundColor: string;
   Chapters: TargetChapterJson[];
@@ -87,12 +87,25 @@ export type ChapterTranslationStatus =
   | 'failed'
   | 'cancelled';
 
+export interface ChapterTranslationFailureDetail {
+  tier: TranslationDegradeTier;
+  batchSentenceCount: number;
+  category: TranslationErrorCategory;
+  errorMessage: string;
+  requestInput: string;
+  rawOutput: string;
+  timestamp: number;
+}
+
 export interface ChapterTranslationState {
   status: ChapterTranslationStatus;
   error?: string;
   updatedAt?: number;
   translatedSentences: number;
   totalSentences: number;
+  activeTier?: TranslationDegradeTier;
+  activeRetryCount?: number;
+  lastFailureDetail?: ChapterTranslationFailureDetail;
 }
 
 export interface AuthorProfileRecord {
@@ -294,6 +307,47 @@ export type UndoDeleteSnapshot =
 export type TranslationBatchStrategy = 'output_80_percent' | 'sentence_count';
 export type ThinkingProtocol = 'none' | 'enable_thinking' | 'reasoning_effort' | 'thinking_type';
 export type ThinkingEffort = 'low' | 'medium' | 'high';
+export type ResponseFormatMode = 'json_schema' | 'json_object' | 'none';
+
+export type TranslationDegradeTier = 1 | 2 | 3;
+
+export type TranslationErrorCategory =
+  | 'timeout'
+  | 'json_format'
+  | 'count_mismatch'
+  | 'http_error'
+  | 'network'
+  | 'unknown';
+
+export interface TranslationTierMetric {
+  sent: number;
+  success: number;
+  failed: number;
+}
+
+export interface TranslationErrorRecord {
+  id: string;
+  timestamp: number;
+  bookTitle: string;
+  chapterId: string;
+  chapterName: string;
+  tier: TranslationDegradeTier;
+  tierLabel: string;
+  attemptIndex: number;
+  maxAttemptsInTier: number;
+  batchSentenceCount: number;
+  category: TranslationErrorCategory;
+  errorMessage: string;
+  requestInput: string;
+  rawOutput: string;
+  isFinalStop: boolean;
+}
+
+export interface TranslationDiagnosticsState {
+  tiers: Record<TranslationDegradeTier, TranslationTierMetric>;
+  errors: TranslationErrorRecord[];
+  updatedAt: number;
+}
 
 export interface LlmConfig {
   baseUrl: string;
@@ -307,9 +361,11 @@ export interface LlmConfig {
   outputBudgetPercent?: number;
   sentencesPerBatch: number;
   sendMaxTokens?: boolean;
+  responseFormatMode?: ResponseFormatMode;
   enableThinking?: boolean;
   thinkingProtocol?: ThinkingProtocol;
   thinkingEffort?: ThinkingEffort;
+  thinkingBudget?: number;
 }
 
 export interface UploadApiConfig {
@@ -320,6 +376,9 @@ export interface UploadApiConfig {
   responseUrlPath: string;
   headersJson: string;
   timeoutMs: number;
+  compressToWebp?: boolean;
+  webpQuality?: number;
+  webpMaxDimension?: number;
 }
 
 export interface SubmitApiConfig {

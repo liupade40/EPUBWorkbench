@@ -84,7 +84,7 @@ function extractReadableBodyText(body: Element): string {
     }
     if (node.nodeType === Node.ELEMENT_NODE) {
       const el = node as Element;
-      const isBlock = READABLE_BLOCK_TAGS.has(el.tagName.toUpperCase());
+      const isBlock = READABLE_BLOCK_TAGS.has((el.localName || el.tagName).toUpperCase());
       if (isBlock) parts.push(' ');
       for (const child of Array.from(el.childNodes)) {
         walk(child);
@@ -94,6 +94,53 @@ function extractReadableBodyText(body: Element): string {
   };
   walk(clone);
   return parts.join('').replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+const VOID_HTML_TAGS = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr',
+]);
+
+/**
+ * Expands XHTML self-closing non-void tags (e.g. `<a id="img017"/>`, `<div/>`, `<span/>`)
+ * into explicit open/close pairs so HTML5 fallback parsing will not leave elements unclosed
+ * and accidentally swallow subsequent `<p>` blocks.
+ */
+function expandSelfClosingNonVoidTags(html: string): string {
+  return html.replace(
+    /<([a-zA-Z][\w:-]*)(\s[^<>]*?)?\s*\/>/g,
+    (match, tagName: string, attrs = '') => {
+      if (VOID_HTML_TAGS.has(tagName.toLowerCase())) {
+        return match;
+      }
+      return `<${tagName}${attrs}></${tagName}>`;
+    }
+  );
+}
+
+/**
+ * Parses an EPUB XHTML/HTML document honoring XML self-closing syntax first,
+ * falling back to HTML5 parsing with self-closing tag expansion for malformed files.
+ */
+function parseEpubHtmlDocument(parser: DOMParser, rawHtml: string): Document {
+  const clean = rawHtml.replace(/^\uFEFF/, '');
+  const xmlDoc = parser.parseFromString(clean, 'application/xhtml+xml');
+  if (!xmlDoc.querySelector('parsererror') && xmlDoc.documentElement) {
+    return xmlDoc;
+  }
+  return parser.parseFromString(expandSelfClosingNonVoidTags(clean), 'text/html');
 }
 
 function getElementsByLocalName(root: Document | Element, localName: string): Element[] {
@@ -325,7 +372,7 @@ export async function parseEpubFile(
     const navFile = getZipFileCaseInsensitive(zip, navItem.fullPath);
     if (navFile) {
       const navHtml = await navFile.async('string');
-      const navDoc = parser.parseFromString(navHtml, 'text/html');
+      const navDoc = parseEpubHtmlDocument(parser, navHtml);
       const navEls = Array.from(navDoc.querySelectorAll('nav'));
       const tocNav =
         navEls.find((n) => (n.getAttribute('epub:type') || n.getAttribute('type') || '').includes('toc')) ||
@@ -407,12 +454,15 @@ export async function parseEpubFile(
     }
 
     const rawHtml = await htmlFile.async('string');
-    const htmlDoc = parser.parseFromString(rawHtml, 'text/html');
+    const htmlDoc = parseEpubHtmlDocument(parser, rawHtml);
 
     // Remove script/style/noscript safely
     htmlDoc.querySelectorAll('script, style, noscript').forEach((el) => el.remove());
 
-    const body = htmlDoc.body || htmlDoc.documentElement;
+    const body =
+      getElementsByLocalName(htmlDoc, 'body')[0] ||
+      htmlDoc.body ||
+      htmlDoc.documentElement;
     if (!body) continue;
 
     const paragraphs: WorkspaceParagraph[] = [];
@@ -478,7 +528,7 @@ export async function parseEpubFile(
     ]);
 
     const walkElement = async (el: Element): Promise<void> => {
-      const tag = el.tagName.toUpperCase();
+      const tag = (el.localName || el.tagName).toUpperCase();
 
       if (tag === 'IMG') {
         const src = el.getAttribute('src') || '';
@@ -487,7 +537,11 @@ export async function parseEpubFile(
       }
 
       if (tag === 'IMAGE') {
-        const href = el.getAttribute('xlink:href') || el.getAttribute('href') || '';
+        const href =
+          el.getAttribute('href') ||
+          el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ||
+          el.getAttribute('xlink:href') ||
+          '';
         await pushMediaParagraph(2, href);
         return;
       }
@@ -505,22 +559,28 @@ export async function parseEpubFile(
       }
 
       if (BLOCK_TAGS.has(tag)) {
-        // Extract any embedded media inside the block first or inline
-        const imgs = Array.from(el.querySelectorAll('img, image'));
-        if (imgs.length > 0) {
-          for (const imgEl of imgs) {
-            const src =
-              imgEl.getAttribute('src') ||
-              imgEl.getAttribute('xlink:href') ||
-              imgEl.getAttribute('href') ||
-              '';
-            await pushMediaParagraph(2, src);
+        const hasNestedBlocks =
+          (tag === 'BLOCKQUOTE' || tag === 'LI') &&
+          Boolean(el.querySelector('p, div, h1, h2, h3, h4, h5, h6, blockquote, ul, ol'));
+        if (!hasNestedBlocks) {
+          // Extract any embedded media inside the block first or inline
+          const imgs = Array.from(el.querySelectorAll('img, image'));
+          if (imgs.length > 0) {
+            for (const imgEl of imgs) {
+              const src =
+                imgEl.getAttribute('src') ||
+                imgEl.getAttribute('href') ||
+                imgEl.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ||
+                imgEl.getAttribute('xlink:href') ||
+                '';
+              await pushMediaParagraph(2, src);
+            }
           }
+          const clone = el.cloneNode(true) as Element;
+          clone.querySelectorAll('img, image, audio, video').forEach((m) => m.remove());
+          pushTextParagraph(clone.textContent || '');
+          return;
         }
-        const clone = el.cloneNode(true) as Element;
-        clone.querySelectorAll('img, image, audio, video').forEach((m) => m.remove());
-        pushTextParagraph(clone.textContent || '');
-        return;
       }
 
       // Container element (div, section, article, figure, etc.)
@@ -537,7 +597,7 @@ export async function parseEpubFile(
           textBuffer += node.textContent || '';
         } else if (node.nodeType === Node.ELEMENT_NODE) {
           const childEl = node as Element;
-          const childTag = childEl.tagName.toUpperCase();
+          const childTag = (childEl.localName || childEl.tagName).toUpperCase();
           if (['SPAN', 'EM', 'STRONG', 'I', 'B', 'A', 'SMALL', 'SUP', 'SUB', 'BR'].includes(childTag)) {
             if (childTag === 'BR') {
               if (textBuffer.trim()) {
@@ -545,8 +605,12 @@ export async function parseEpubFile(
                 textBuffer = '';
               }
             } else {
-              const nestedMedia = childEl.querySelectorAll('img, image');
-              if (nestedMedia.length > 0) {
+              const hasNestedBlockOrMedia = Boolean(
+                childEl.querySelector(
+                  'img, image, audio, video, p, div, h1, h2, h3, h4, h5, h6, blockquote, li, pre, figcaption, section, article, ul, ol, table, br'
+                )
+              );
+              if (hasNestedBlockOrMedia) {
                 if (textBuffer.trim()) {
                   pushTextParagraph(textBuffer);
                   textBuffer = '';
@@ -622,7 +686,7 @@ export async function parseEpubFile(
     Cover: coverAsset?.previewUrl || '',
     CoverAssetId: coverAsset?.id,
     Level: '',
-    Lexile: null,
+    Lexile: 0,
     AuthorIntroduction: '',
     BackgroundColor: '#F4F0E8',
     Category: [''],

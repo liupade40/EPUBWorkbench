@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Trash2, X } from 'lucide-react';
 import { OperationLog } from '../types/epub';
 
@@ -15,11 +15,32 @@ export const OperationLogsDrawer: React.FC<OperationLogsDrawerProps> = ({
   onClose,
   onClearLogs,
 }) => {
-  const [confirmingClear, setConfirmingClear] = React.useState(false);
+  const [confirmingClear, setConfirmingClear] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setConfirmingClear(false);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-[#1C1917]/30 backdrop-blur-[1px]">
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-[#1C1917]/30 backdrop-blur-[1px]"
+      role="dialog"
+      aria-modal="true"
+      aria-label="操作记录与异常日志"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div className="w-full max-w-md bg-[#FFFFFF] h-full border-l border-[#E5DFD3] flex flex-col shadow-xl">
         <div className="px-5 py-4 border-b border-[#E5DFD3] bg-[#FBF9F5] flex items-center justify-between">
           <div>

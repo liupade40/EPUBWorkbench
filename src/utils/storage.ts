@@ -6,6 +6,7 @@ import {
   MediaAssetRecord,
   PreviewPreferences,
   SubmitApiConfig,
+  TranslationDiagnosticsState,
   UploadApiConfig,
   WorkspaceDraftRecord,
 } from '../types/epub';
@@ -20,6 +21,7 @@ const STORE_BOOKS = 'books';
 const LS_LLM_CONFIG = 'epub_wb_llm_config';
 const LS_UPLOAD_CONFIG = 'epub_wb_upload_config';
 const LS_SUBMIT_CONFIG = 'epub_wb_submit_config';
+const LS_TRANSLATION_DIAGNOSTICS = 'epub_wb_translation_diagnostics';
 
 export const DEFAULT_LLM_CONFIG: LlmConfig = {
   baseUrl: 'https://api.openai.com/v1',
@@ -28,12 +30,13 @@ export const DEFAULT_LLM_CONFIG: LlmConfig = {
   temperature: 0.3,
   timeoutMs: 300000,
   systemPrompt:
-    'You are a senior literary translator specializing in English-to-Simplified-Chinese book publishing. Translate each numbered English sentence into natural, faithful, fluent Simplified Chinese. Preserve tone, character names, and punctuation accurately. Return ONLY valid JSON with key "translations" containing an array of strings with the exact same length and order as the input.',
+    'You are a senior literary translator specializing in English-to-Simplified-Chinese book publishing. Translate each numbered English sentence into natural, faithful, fluent Simplified Chinese. Preserve tone, character names, and punctuation accurately. Return ONLY valid RFC 8259 JSON with key "translations" containing an array of strings with the exact same length and order as the input. Always delimit JSON strings with ASCII double quotes (") only—never Chinese quotes (“ or ”) as JSON boundaries—and escape any internal ASCII " as \\".',
   batchStrategy: 'output_80_percent',
   maxOutputTokens: 32768,
   outputBudgetPercent: 85,
   sentencesPerBatch: 50,
   sendMaxTokens: false,
+  responseFormatMode: 'json_schema',
   enableThinking: false,
   thinkingProtocol: 'none',
   thinkingEffort: 'medium',
@@ -47,6 +50,9 @@ export const DEFAULT_UPLOAD_CONFIG: UploadApiConfig = {
   responseUrlPath: 'data',
   headersJson: '{}',
   timeoutMs: 120000,
+  compressToWebp: true,
+  webpQuality: 0.82,
+  webpMaxDimension: 1600,
 };
 
 export const DEFAULT_SUBMIT_CONFIG: SubmitApiConfig = {
@@ -113,30 +119,6 @@ export async function clearWorkspaceDraft(): Promise<void> {
   await runTx(STORE_DRAFT, 'readwrite', (store) => store.delete('current'));
 }
 
-export async function saveMediaAssetsToDb(assets: MediaAssetRecord[]): Promise<void> {
-  const db = await openDatabase();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_MEDIA, 'readwrite');
-    const store = tx.objectStore(STORE_MEDIA);
-    for (const asset of assets) {
-      // Do not persist transient object URLs
-      const serializable: MediaAssetRecord = {
-        ...asset,
-        previewUrl: undefined,
-      };
-      store.put(serializable);
-    }
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error || new Error('保存媒体缓存失败'));
-    };
-  });
-}
-
 export async function replaceAllMediaAssetsInDb(
   assets: Record<string, MediaAssetRecord>
 ): Promise<void> {
@@ -186,10 +168,6 @@ export async function listArchiveRecords(): Promise<BookArchiveRecord[]> {
   return (list || []).sort((a, b) => b.savedAt - a.savedAt);
 }
 
-export async function deleteArchiveRecord(id: string): Promise<void> {
-  await runTx(STORE_ARCHIVES, 'readwrite', (store) => store.delete(id));
-}
-
 export async function saveBookRecord(record: EpubLibraryRecord): Promise<void> {
   await runTx(STORE_BOOKS, 'readwrite', (store) => store.put(record));
 }
@@ -230,6 +208,12 @@ export function loadLlmConfig(): LlmConfig {
       localStorage.setItem('epub_wb_llm_batch_defaults_migrated_v3', '1');
       localStorage.setItem(LS_LLM_CONFIG, JSON.stringify(merged));
     }
+    if (!merged.responseFormatMode) {
+      merged.responseFormatMode = 'json_schema';
+    }
+    if (!merged.sentencesPerBatch || merged.sentencesPerBatch < 10) {
+      merged.sentencesPerBatch = Math.max(10, Number(merged.sentencesPerBatch) || 50);
+    }
     return merged;
   } catch {
     return DEFAULT_LLM_CONFIG;
@@ -239,6 +223,72 @@ export function loadLlmConfig(): LlmConfig {
 export function saveLlmConfig(config: LlmConfig): void {
   try {
     localStorage.setItem(LS_LLM_CONFIG, JSON.stringify(config));
+  } catch {
+    // Ignore storage quota issues
+  }
+}
+
+export function createEmptyTranslationDiagnostics(): TranslationDiagnosticsState {
+  return {
+    tiers: {
+      1: { sent: 0, success: 0, failed: 0 },
+      2: { sent: 0, success: 0, failed: 0 },
+      3: { sent: 0, success: 0, failed: 0 },
+    },
+    errors: [],
+    updatedAt: Date.now(),
+  };
+}
+
+export function loadTranslationDiagnostics(): TranslationDiagnosticsState {
+  try {
+    const raw = localStorage.getItem(LS_TRANSLATION_DIAGNOSTICS);
+    if (!raw) return createEmptyTranslationDiagnostics();
+    const parsed = JSON.parse(raw) as Partial<TranslationDiagnosticsState>;
+    const empty = createEmptyTranslationDiagnostics();
+    return {
+      tiers: {
+        1: {
+          sent: Number(parsed.tiers?.[1]?.sent) || 0,
+          success: Number(parsed.tiers?.[1]?.success) || 0,
+          failed: Number(parsed.tiers?.[1]?.failed) || 0,
+        },
+        2: {
+          sent: Number(parsed.tiers?.[2]?.sent) || 0,
+          success: Number(parsed.tiers?.[2]?.success) || 0,
+          failed: Number(parsed.tiers?.[2]?.failed) || 0,
+        },
+        3: {
+          sent: Number(parsed.tiers?.[3]?.sent) || 0,
+          success: Number(parsed.tiers?.[3]?.success) || 0,
+          failed: Number(parsed.tiers?.[3]?.failed) || 0,
+        },
+      },
+      errors: Array.isArray(parsed.errors) ? parsed.errors.slice(0, 60) : empty.errors,
+      updatedAt: Number(parsed.updatedAt) || Date.now(),
+    };
+  } catch {
+    return createEmptyTranslationDiagnostics();
+  }
+}
+
+export function saveTranslationDiagnostics(state: TranslationDiagnosticsState): void {
+  try {
+    const compact: TranslationDiagnosticsState = {
+      ...state,
+      errors: state.errors.slice(0, 60).map((err) => ({
+        ...err,
+        requestInput:
+          err.requestInput.length > 30000
+            ? `${err.requestInput.slice(0, 30000)}\n...（内容过长，已截断保留前 30,000 字符）`
+            : err.requestInput,
+        rawOutput:
+          err.rawOutput.length > 30000
+            ? `${err.rawOutput.slice(0, 30000)}\n...（内容过长，已截断保留前 30,000 字符）`
+            : err.rawOutput,
+      })),
+    };
+    localStorage.setItem(LS_TRANSLATION_DIAGNOSTICS, JSON.stringify(compact));
   } catch {
     // Ignore storage quota issues
   }
@@ -263,6 +313,15 @@ export function loadUploadConfig(): UploadApiConfig {
       }
       localStorage.setItem('epub_wb_upload_fitread_migrated_v1', '1');
       localStorage.setItem(LS_UPLOAD_CONFIG, JSON.stringify(merged));
+    }
+    if (merged.compressToWebp === undefined) {
+      merged.compressToWebp = DEFAULT_UPLOAD_CONFIG.compressToWebp;
+    }
+    if (!merged.webpQuality || merged.webpQuality < 0.3 || merged.webpQuality > 0.98) {
+      merged.webpQuality = DEFAULT_UPLOAD_CONFIG.webpQuality;
+    }
+    if (merged.webpMaxDimension === undefined || merged.webpMaxDimension < 0) {
+      merged.webpMaxDimension = DEFAULT_UPLOAD_CONFIG.webpMaxDimension;
     }
     return merged;
   } catch {

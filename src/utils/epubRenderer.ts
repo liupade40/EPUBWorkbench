@@ -99,8 +99,14 @@ function isExternalOrDataUrl(raw: string): boolean {
   );
 }
 
+export interface EpubRenderedChapter {
+  html: string;
+  rawSource: string;
+  resolvedPath: string;
+}
+
 export interface EpubSourceRenderer {
-  renderChapter: (sourceHref: string) => Promise<string>;
+  renderChapter: (sourceHref: string) => Promise<EpubRenderedChapter>;
   dispose: () => void;
 }
 
@@ -261,7 +267,7 @@ export function createEpubSourceRenderer(epubBlob: Blob): EpubSourceRenderer {
     return resolved.join(', ');
   };
 
-  const renderChapter = async (sourceHref: string): Promise<string> => {
+  const renderChapter = async (sourceHref: string): Promise<EpubRenderedChapter> => {
     const zip = await getZip();
     const entry = getZipFileCaseInsensitive(zip, sourceHref);
     if (!entry) {
@@ -283,12 +289,23 @@ export function createEpubSourceRenderer(epubBlob: Blob): EpubSourceRenderer {
     const importedRoot = htmlDoc.importNode(sourceDoc.documentElement, true);
     htmlDoc.replaceChild(importedRoot, htmlDoc.documentElement);
 
-    // Strip scripts & inline event attributes for safe sandboxed preview
-    htmlDoc.querySelectorAll('script').forEach((el) => el.remove());
+    // Strip active/unsafe tags, inline event handlers, and scriptable URL schemes for safe sandboxed preview
+    htmlDoc
+      .querySelectorAll('script, iframe, object, embed, base, meta[http-equiv="refresh" i]')
+      .forEach((el) => el.remove());
+    const urlCheckAttrs = new Set(['href', 'src', 'action', 'formaction', 'xlink:href', 'data']);
     htmlDoc.querySelectorAll('*').forEach((el) => {
       for (const attr of Array.from(el.attributes)) {
-        if (attr.name.toLowerCase().startsWith('on')) {
+        const lowerName = attr.name.toLowerCase();
+        if (lowerName.startsWith('on')) {
           el.removeAttribute(attr.name);
+          continue;
+        }
+        if (urlCheckAttrs.has(lowerName)) {
+          const compactVal = attr.value.replace(/[\u0000-\u0020]+/g, '').toLowerCase();
+          if (compactVal.startsWith('javascript:') || compactVal.startsWith('vbscript:')) {
+            el.removeAttribute(attr.name);
+          }
         }
       }
     });
@@ -374,13 +391,10 @@ export function createEpubSourceRenderer(epubBlob: Blob): EpubSourceRenderer {
       }
     };
 
-    const mediaEls = Array.from(
-      htmlDoc.querySelectorAll('img, source, audio, video, object')
-    );
+    const mediaEls = Array.from(htmlDoc.querySelectorAll('img, source, audio, video'));
     for (const el of mediaEls) {
       await resolveAttr(el, 'src');
       await resolveAttr(el, 'poster');
-      await resolveAttr(el, 'data');
       const srcsetVal = el.getAttribute('srcset');
       if (srcsetVal) {
         el.setAttribute('srcset', await resolveSrcsetValue(srcsetVal, chapterPath));
@@ -407,7 +421,11 @@ export function createEpubSourceRenderer(epubBlob: Blob): EpubSourceRenderer {
       }
     }
 
-    return `<!DOCTYPE html>\n${htmlDoc.documentElement.outerHTML}`;
+    return {
+      html: `<!DOCTYPE html>\n${htmlDoc.documentElement.outerHTML}`,
+      rawSource: rawHtml,
+      resolvedPath: chapterPath,
+    };
   };
 
   return {

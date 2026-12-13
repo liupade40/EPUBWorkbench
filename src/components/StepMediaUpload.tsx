@@ -3,18 +3,13 @@ import {
   AlertCircle,
   CheckCircle2,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   ChevronUp,
   Image as ImageIcon,
   ImagePlus,
   Loader2,
-  Maximize2,
-  Minimize2,
   RotateCw,
   Trash2,
   Upload,
-  X,
   ZoomIn,
 } from 'lucide-react';
 import {
@@ -24,6 +19,7 @@ import {
   WorkspaceChapter,
 } from '../types/epub';
 import { loadApiConfigCollapsed, saveApiConfigCollapsed } from '../utils/storage';
+import { LightboxImageItem, useImageLightbox } from './ImageLightbox';
 
 export interface ActiveMediaItem {
   key: string;
@@ -89,12 +85,7 @@ export const StepMediaUpload: React.FC<StepMediaUploadProps> = ({
     loadApiConfigCollapsed('media')
   );
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
-  const [lightboxItemKey, setLightboxItemKey] = useState<string | null>(null);
-  const [lightboxZoomActual, setLightboxZoomActual] = useState(false);
-  const [lightboxNaturalSize, setLightboxNaturalSize] = useState<{
-    width: number;
-    height: number;
-  } | null>(null);
+  const { openGallery } = useImageLightbox();
 
   // Build active media queue from cover and all active chapters' Type:2 paragraphs
   const activeMediaItems = useMemo<ActiveMediaItem[]>(() => {
@@ -226,50 +217,31 @@ export const StepMediaUpload: React.FC<StepMediaUploadProps> = ({
     }
   };
 
-  // Previewable items for Lightbox navigation
+  // Previewable items for shared global Lightbox navigation
   const previewableItems = useMemo(
     () =>
       activeMediaItems
         .map((item) => ({
-          item,
-          src: item.asset?.previewUrl || item.currentUrl,
+          key: item.key,
+          lightboxItem: {
+            src: item.asset?.previewUrl || item.currentUrl,
+            title: item.label,
+            subtitle: item.asset?.fileName,
+            fileSizeBytes: item.asset?.size,
+          } satisfies LightboxImageItem,
         }))
-        .filter((entry) => Boolean(entry.src)),
+        .filter((entry) => Boolean(entry.lightboxItem.src)),
     [activeMediaItems]
   );
 
-  const activeLightboxIndex = useMemo(() => {
-    if (!lightboxItemKey) return -1;
-    return previewableItems.findIndex((entry) => entry.item.key === lightboxItemKey);
-  }, [lightboxItemKey, previewableItems]);
-
-  const activeLightboxEntry =
-    activeLightboxIndex >= 0 ? previewableItems[activeLightboxIndex] : null;
-
-  useEffect(() => {
-    setLightboxNaturalSize(null);
-    setLightboxZoomActual(false);
-  }, [lightboxItemKey]);
-
-  useEffect(() => {
-    if (!activeLightboxEntry) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setLightboxItemKey(null);
-      } else if (e.key === 'ArrowLeft' && previewableItems.length > 1) {
-        e.preventDefault();
-        const prevIdx =
-          (activeLightboxIndex - 1 + previewableItems.length) % previewableItems.length;
-        setLightboxItemKey(previewableItems[prevIdx].item.key);
-      } else if (e.key === 'ArrowRight' && previewableItems.length > 1) {
-        e.preventDefault();
-        const nextIdx = (activeLightboxIndex + 1) % previewableItems.length;
-        setLightboxItemKey(previewableItems[nextIdx].item.key);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeLightboxEntry, activeLightboxIndex, previewableItems]);
+  const handleOpenMediaLightbox = (itemKey: string) => {
+    const idx = previewableItems.findIndex((entry) => entry.key === itemKey);
+    if (idx < 0) return;
+    openGallery(
+      previewableItems.map((entry) => entry.lightboxItem),
+      idx
+    );
+  };
 
   const openReplacePicker = (
     target: { type: 'cover' } | { type: 'paragraph'; chapterId: string; paragraphId: string }
@@ -352,9 +324,12 @@ export const StepMediaUpload: React.FC<StepMediaUploadProps> = ({
             <h2 className="text-sm font-semibold text-[#1C1917]">图片上传接口配置</h2>
             {isConfigCollapsed && (
               <>
-                <span className="text-xs font-mono text-[#57534E] truncate max-w-[460px]">
+                <span className="text-xs font-mono text-[#57534E] truncate max-w-[520px]">
                   {uploadConfig.method} · {uploadConfig.endpointUrl || '未配置接口 URL'} · 字段{' '}
-                  {uploadConfig.fieldName || 'file'}
+                  {uploadConfig.fieldName || 'file'} ·{' '}
+                  {uploadConfig.compressToWebp !== false
+                    ? `自动转 WebP (${Math.round((uploadConfig.webpQuality ?? 0.82) * 100)}%)`
+                    : '原图上传'}
                 </span>
                 {!hasUploadEndpoint && (
                   <span className="text-xs font-medium text-[#B45309] whitespace-nowrap shrink-0">
@@ -456,18 +431,32 @@ export const StepMediaUpload: React.FC<StepMediaUploadProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-[#44403C] mb-1">超时 (ms)</label>
+                <label className="block text-xs font-medium text-[#44403C] mb-1">超时 (秒)</label>
                 <input
                   type="number"
-                  step="5000"
-                  min="3000"
-                  value={uploadConfig.timeoutMs}
+                  step="5"
+                  min="3"
+                  max="600"
+                  value={uploadConfig.timeoutMs > 0 ? Math.round(uploadConfig.timeoutMs / 1000) : ''}
                   onChange={(e) =>
                     onUpdateUploadConfig({
                       ...uploadConfig,
-                      timeoutMs: Number(e.target.value) || 120000,
+                      timeoutMs:
+                        e.target.value === ''
+                          ? 0
+                          : Math.max(0, Math.round(Number(e.target.value))) * 1000,
                     })
                   }
+                  onBlur={() => {
+                    const clampedSec = Math.min(
+                      600,
+                      Math.max(3, Math.round((uploadConfig.timeoutMs || 120000) / 1000))
+                    );
+                    if (clampedSec * 1000 !== uploadConfig.timeoutMs) {
+                      onUpdateUploadConfig({ ...uploadConfig, timeoutMs: clampedSec * 1000 });
+                    }
+                  }}
+                  placeholder="120"
                   className="w-full px-3 py-1.5 text-xs font-mono tabular-nums bg-[#FBF9F5] border border-[#D6CEBE] rounded focus:outline-none focus:border-[#1E3A8A]"
                 />
               </div>
@@ -503,6 +492,89 @@ export const StepMediaUpload: React.FC<StepMediaUploadProps> = ({
                   className="w-full px-3 py-1.5 text-xs font-mono bg-[#FBF9F5] border border-[#D6CEBE] rounded focus:outline-none focus:border-[#1E3A8A]"
                 />
               </div>
+            </div>
+
+            {/* Client-side WebP Compression Settings */}
+            <div className="flex flex-wrap items-center gap-3 text-xs bg-[#FBF9F5] border border-[#E5DFD3] rounded-md px-3.5 py-2.5">
+              <span className="font-medium text-[#44403C] whitespace-nowrap">
+                上传前 WebP 压缩：
+              </span>
+              <div className="flex items-center gap-1 p-0.5 bg-[#F4F0E8] rounded border border-[#E5DFD3]">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateUploadConfig({ ...uploadConfig, compressToWebp: true })
+                  }
+                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    uploadConfig.compressToWebp !== false
+                      ? 'bg-[#1E3A8A] text-white shadow-xs'
+                      : 'text-[#57534E] hover:text-[#1C1917]'
+                  }`}
+                >
+                  开启（推荐）
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateUploadConfig({ ...uploadConfig, compressToWebp: false })
+                  }
+                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    uploadConfig.compressToWebp === false
+                      ? 'bg-white text-[#1C1917] shadow-xs'
+                      : 'text-[#57534E] hover:text-[#1C1917]'
+                  }`}
+                >
+                  关闭（传原图）
+                </button>
+              </div>
+
+              {uploadConfig.compressToWebp !== false && (
+                <>
+                  <label className="inline-flex items-center gap-1.5 text-[#44403C]">
+                    <span className="whitespace-nowrap">画质：</span>
+                    <select
+                      value={String(uploadConfig.webpQuality ?? 0.82)}
+                      onChange={(e) =>
+                        onUpdateUploadConfig({
+                          ...uploadConfig,
+                          webpQuality: Number(e.target.value) || 0.82,
+                        })
+                      }
+                      className="px-2 py-1 text-xs bg-white border border-[#D6CEBE] rounded focus:outline-none focus:border-[#1E3A8A]"
+                    >
+                      <option value="0.72">72% · 高压缩</option>
+                      <option value="0.82">82% · 推荐平衡</option>
+                      <option value="0.88">88% · 高清</option>
+                      <option value="0.94">94% · 极高画质</option>
+                    </select>
+                  </label>
+
+                  <label className="inline-flex items-center gap-1.5 text-[#44403C]">
+                    <span className="whitespace-nowrap">最大边长：</span>
+                    <select
+                      value={String(uploadConfig.webpMaxDimension ?? 1600)}
+                      onChange={(e) =>
+                        onUpdateUploadConfig({
+                          ...uploadConfig,
+                          webpMaxDimension: Number(e.target.value) || 0,
+                        })
+                      }
+                      className="px-2 py-1 text-xs bg-white border border-[#D6CEBE] rounded focus:outline-none focus:border-[#1E3A8A]"
+                    >
+                      <option value="0">不缩放（原尺寸）</option>
+                      <option value="1200">1200 px</option>
+                      <option value="1600">1600 px（推荐）</option>
+                      <option value="2400">2400 px</option>
+                    </select>
+                  </label>
+                </>
+              )}
+
+              <span className="text-[#57534E]">
+                {uploadConfig.compressToWebp !== false
+                  ? '浏览器本地转 WebP 后再上传（自动跳过 SVG/GIF；体积未变小则保留原图）'
+                  : '保持 EPUB 原图格式与大小直接上传'}
+              </span>
             </div>
           </>
         )}
@@ -679,7 +751,7 @@ export const StepMediaUpload: React.FC<StepMediaUploadProps> = ({
                       {previewSrc ? (
                         <button
                           type="button"
-                          onClick={() => setLightboxItemKey(item.key)}
+                          onClick={() => handleOpenMediaLightbox(item.key)}
                           title="点击查看大图"
                           aria-label={`查看大图：${item.label}`}
                           className="group relative w-20 h-20 rounded border border-[#D6CEBE] bg-[#F4F0E8] overflow-hidden shrink-0 flex items-center justify-center cursor-zoom-in focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A8A]"
@@ -840,151 +912,6 @@ export const StepMediaUpload: React.FC<StepMediaUploadProps> = ({
           </div>
         )}
       </div>
-
-      {/* Full-size Image Lightbox Modal */}
-      {activeLightboxEntry && (
-        <div
-          className="fixed inset-0 z-50 flex flex-col bg-[#1C1917]/88 backdrop-blur-sm"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`大图预览：${activeLightboxEntry.item.label}`}
-          onClick={() => setLightboxItemKey(null)}
-        >
-          {/* Lightbox Top Bar */}
-          <div
-            className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 bg-[#1C1917]/90 border-b border-white/10 text-white"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="min-w-0 flex-1 space-y-0.5">
-              <div className="text-sm font-medium truncate">
-                {activeLightboxEntry.item.label}
-              </div>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-white/70 font-mono tabular-nums">
-                {activeLightboxEntry.item.asset?.fileName && (
-                  <span>{activeLightboxEntry.item.asset.fileName}</span>
-                )}
-                {activeLightboxEntry.item.asset && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>{(activeLightboxEntry.item.asset.size / 1024).toFixed(1)} KB</span>
-                  </>
-                )}
-                {lightboxNaturalSize && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      {lightboxNaturalSize.width} × {lightboxNaturalSize.height} px
-                    </span>
-                  </>
-                )}
-                {previewableItems.length > 1 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      {activeLightboxIndex + 1} / {previewableItems.length}
-                    </span>
-                  </>
-                )}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              {previewableItems.length > 1 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const prevIdx =
-                        (activeLightboxIndex - 1 + previewableItems.length) %
-                        previewableItems.length;
-                      setLightboxItemKey(previewableItems[prevIdx].item.key);
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-white/10 hover:bg-white/20 rounded transition-colors whitespace-nowrap shrink-0"
-                    title="上一张 (←)"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                    上一张
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const nextIdx = (activeLightboxIndex + 1) % previewableItems.length;
-                      setLightboxItemKey(previewableItems[nextIdx].item.key);
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-white/10 hover:bg-white/20 rounded transition-colors whitespace-nowrap shrink-0"
-                    title="下一张 (→)"
-                  >
-                    下一张
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                </>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setLightboxZoomActual((prev) => !prev)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-white/10 hover:bg-white/20 rounded transition-colors whitespace-nowrap shrink-0"
-              >
-                {lightboxZoomActual ? (
-                  <>
-                    <Minimize2 className="w-3.5 h-3.5" />
-                    适应窗口
-                  </>
-                ) : (
-                  <>
-                    <Maximize2 className="w-3.5 h-3.5" />
-                    原始尺寸
-                  </>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setLightboxItemKey(null)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-white bg-white/10 hover:bg-white/20 rounded transition-colors whitespace-nowrap shrink-0"
-                aria-label="关闭大图预览"
-                title="关闭 (Esc)"
-              >
-                <X className="w-4 h-4" />
-                关闭
-              </button>
-            </div>
-          </div>
-
-          {/* Lightbox Image Viewport */}
-          <div
-            className={`flex-1 flex p-6 ${
-              lightboxZoomActual
-                ? 'overflow-auto items-start justify-start'
-                : 'overflow-hidden items-center justify-center'
-            }`}
-          >
-            <img
-              src={activeLightboxEntry.src}
-              alt={activeLightboxEntry.item.asset?.fileName || activeLightboxEntry.item.label}
-              referrerPolicy="no-referrer"
-              onClick={(e) => {
-                e.stopPropagation();
-                setLightboxZoomActual((prev) => !prev);
-              }}
-              onLoad={(e) => {
-                const img = e.currentTarget;
-                if (img.naturalWidth && img.naturalHeight) {
-                  setLightboxNaturalSize({
-                    width: img.naturalWidth,
-                    height: img.naturalHeight,
-                  });
-                }
-              }}
-              className={
-                lightboxZoomActual
-                  ? 'max-w-none max-h-none m-auto rounded shadow-2xl bg-white cursor-zoom-out'
-                  : 'max-w-[92vw] max-h-[82vh] object-contain rounded shadow-2xl bg-white cursor-zoom-in'
-              }
-            />
-          </div>
-        </div>
-      )}
     </div>
   );
 };

@@ -8,7 +8,9 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Code2,
   Columns2,
+  Copy,
   Eye,
   Image as ImageIcon,
   Layers,
@@ -21,6 +23,7 @@ import {
   Trash2,
   Video,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import {
   TargetBookJson,
@@ -35,6 +38,7 @@ import {
   createEpubSourceRenderer,
   EpubSourceRenderer,
 } from '../utils/epubRenderer';
+import { LightboxImageItem, useImageLightbox } from './ImageLightbox';
 
 interface StepPreviewReaderProps {
   targetJson: TargetBookJson;
@@ -132,9 +136,14 @@ export const StepPreviewReader: React.FC<StepPreviewReaderProps> = ({
     Boolean(initialPrefs.showOriginalEpub)
   );
 
-  // Original EPUB iframe state
+  // Original EPUB iframe & source viewer state
   const rendererRef = useRef<EpubSourceRenderer | null>(null);
   const [epubChapterHtml, setEpubChapterHtml] = useState<string>('');
+  const [epubRawSource, setEpubRawSource] = useState<string>('');
+  const [epubViewMode, setEpubViewMode] = useState<'rendered' | 'source'>('rendered');
+  const [sourceSearchQuery, setSourceSearchQuery] = useState<string>('');
+  const [sourceWrapLines, setSourceWrapLines] = useState<boolean>(true);
+  const [copiedSource, setCopiedSource] = useState<boolean>(false);
   const [isRenderingEpub, setIsRenderingEpub] = useState<boolean>(false);
   const [epubRenderError, setEpubRenderError] = useState<string | null>(null);
 
@@ -162,10 +171,44 @@ export const StepPreviewReader: React.FC<StepPreviewReaderProps> = ({
     );
   }, [pairedChapters, searchQuery]);
 
+  const { openImage, openGallery } = useImageLightbox();
+
   const activeItem = useMemo<PairedChapterItem | null>(() => {
     if (pairedChapters.length === 0) return null;
     return pairedChapters.find((item) => item.id === activeChapterId) || pairedChapters[0];
   }, [pairedChapters, activeChapterId]);
+
+  const chapterImageGallery = useMemo<
+    { paragraphId: string; item: LightboxImageItem }[]
+  >(() => {
+    if (!activeItem) return [];
+    const jsonParas = activeItem.jsonChapter.Paragraphs || [];
+    const wsParas = activeItem.wsChapter.Paragraphs || [];
+    const result: { paragraphId: string; item: LightboxImageItem }[] = [];
+    jsonParas.forEach((p, idx) => {
+      if (p.Type === 2 && p.MediaUrl) {
+        const pid = wsParas[idx]?.id || `para_${idx}`;
+        result.push({
+          paragraphId: pid,
+          item: {
+            src: p.MediaUrl,
+            title: `${activeItem.jsonChapter.Name} · 第 ${idx + 1} 段图片`,
+            subtitle: wsParas[idx]?.AssetId || p.MediaUrl,
+          },
+        });
+      }
+    });
+    return result;
+  }, [activeItem]);
+
+  const openChapterImageAt = (paragraphId: string) => {
+    const idx = chapterImageGallery.findIndex((entry) => entry.paragraphId === paragraphId);
+    if (idx < 0) return;
+    openGallery(
+      chapterImageGallery.map((entry) => entry.item),
+      idx
+    );
+  };
 
   const safeEdgeCount = Math.max(1, Math.min(99, Number(edgeParagraphCount) || 3));
 
@@ -263,6 +306,7 @@ export const StepPreviewReader: React.FC<StepPreviewReaderProps> = ({
   useEffect(() => {
     if (!showOriginalEpub || !epubBlob || !activeSourceHref || !rendererRef.current) {
       setEpubChapterHtml('');
+      setEpubRawSource('');
       setEpubRenderError(null);
       setIsRenderingEpub(false);
       return;
@@ -274,15 +318,17 @@ export const StepPreviewReader: React.FC<StepPreviewReaderProps> = ({
 
     rendererRef.current
       .renderChapter(activeSourceHref)
-      .then((html) => {
+      .then((res) => {
         if (!cancelled) {
-          setEpubChapterHtml(html);
+          setEpubChapterHtml(res.html);
+          setEpubRawSource(res.rawSource);
           setIsRenderingEpub(false);
         }
       })
       .catch((err) => {
         if (!cancelled) {
           setEpubChapterHtml('');
+          setEpubRawSource('');
           setEpubRenderError(
             err instanceof Error ? err.message : '原 EPUB 章节排版还原失败'
           );
@@ -294,6 +340,70 @@ export const StepPreviewReader: React.FC<StepPreviewReaderProps> = ({
       cancelled = true;
     };
   }, [showOriginalEpub, epubBlob, activeSourceHref]);
+
+  const epubSourceLines = useMemo(() => {
+    if (!epubRawSource) return [];
+    return epubRawSource.replace(/\r\n/g, '\n').split('\n');
+  }, [epubRawSource]);
+
+  const epubSourceByteKb = useMemo(() => {
+    if (!epubRawSource) return '0.0';
+    return (new Blob([epubRawSource]).size / 1024).toFixed(1);
+  }, [epubRawSource]);
+
+  const sourceMatchCount = useMemo(() => {
+    const q = sourceSearchQuery.trim().toLowerCase();
+    if (!q || !epubRawSource) return 0;
+    const lower = epubRawSource.toLowerCase();
+    let count = 0;
+    let pos = 0;
+    while ((pos = lower.indexOf(q, pos)) !== -1) {
+      count += 1;
+      pos += q.length;
+    }
+    return count;
+  }, [epubRawSource, sourceSearchQuery]);
+
+  const handleCopyEpubSource = () => {
+    if (!epubRawSource || !navigator.clipboard) return;
+    navigator.clipboard
+      .writeText(epubRawSource)
+      .then(() => {
+        setCopiedSource(true);
+        setTimeout(() => setCopiedSource(false), 1800);
+      })
+      .catch(() => {});
+  };
+
+  const renderHighlightedSourceLine = (line: string, query: string): React.ReactNode => {
+    const q = query.trim();
+    if (!q) return line || ' ';
+    const lowerLine = line.toLowerCase();
+    const lowerQ = q.toLowerCase();
+    const parts: React.ReactNode[] = [];
+    let cursor = 0;
+    let idx = lowerLine.indexOf(lowerQ, cursor);
+    let keyIdx = 0;
+    while (idx !== -1) {
+      if (idx > cursor) {
+        parts.push(line.slice(cursor, idx));
+      }
+      parts.push(
+        <mark
+          key={keyIdx++}
+          className="bg-[#FEF08A] text-[#1C1917] rounded-xs px-0.5"
+        >
+          {line.slice(idx, idx + q.length)}
+        </mark>
+      );
+      cursor = idx + q.length;
+      idx = lowerLine.indexOf(lowerQ, cursor);
+    }
+    if (cursor < line.length) {
+      parts.push(line.slice(cursor));
+    }
+    return parts.length > 0 ? parts : ' ';
+  };
 
   const updatePrefs = (next: {
     rangeMode?: RangeMode;
@@ -387,12 +497,23 @@ export const StepPreviewReader: React.FC<StepPreviewReaderProps> = ({
             <div className="space-y-2">
               <div className="rounded-md border border-[#E5DFD3] bg-[#FBF9F5] p-3 flex items-center justify-center min-h-[120px]">
                 {jsonPara.MediaUrl ? (
-                  <img
-                    src={jsonPara.MediaUrl}
-                    alt={`第 ${paraNum} 段插图`}
-                    referrerPolicy="no-referrer"
-                    className="max-h-80 w-auto rounded object-contain"
-                  />
+                  <button
+                    type="button"
+                    onClick={() => openChapterImageAt(paragraphId)}
+                    title="点击查看大图"
+                    aria-label={`点击放大查看第 ${paraNum} 段插图`}
+                    className="group relative inline-flex items-center justify-center rounded overflow-hidden cursor-zoom-in focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A8A]"
+                  >
+                    <img
+                      src={jsonPara.MediaUrl}
+                      alt={`第 ${paraNum} 段插图`}
+                      referrerPolicy="no-referrer"
+                      className="max-h-80 w-auto rounded object-contain transition-transform duration-150 group-hover:scale-[1.02]"
+                    />
+                    <span className="pointer-events-none absolute bottom-2 right-2 p-1.5 rounded bg-[#1C1917]/65 text-white opacity-0 group-hover:opacity-100 transition-opacity">
+                      <ZoomIn className="w-4 h-4" />
+                    </span>
+                  </button>
                 ) : (
                   <div className="flex flex-col items-center gap-1.5 py-6 text-xs text-[#78716C]">
                     <ImageIcon className="w-6 h-6 text-[#A8A29E]" />
@@ -562,20 +683,30 @@ export const StepPreviewReader: React.FC<StepPreviewReaderProps> = ({
             </>
           ) : (
             <div className="flex flex-col sm:flex-row items-start gap-4">
-              {jsonPara.Type === 2 && (
-                <div className="w-24 h-20 rounded border border-[#D6CEBE] bg-[#F4F0E8] overflow-hidden flex items-center justify-center shrink-0">
-                  {jsonPara.MediaUrl ? (
+              {jsonPara.Type === 2 &&
+                (jsonPara.MediaUrl ? (
+                  <button
+                    type="button"
+                    onClick={() => openChapterImageAt(paragraphId)}
+                    title="点击查看大图"
+                    aria-label={`点击放大查看第 ${paraNum} 段图片`}
+                    className="group relative w-24 h-20 rounded border border-[#D6CEBE] bg-[#F4F0E8] overflow-hidden flex items-center justify-center shrink-0 cursor-zoom-in focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A8A]"
+                  >
                     <img
                       src={jsonPara.MediaUrl}
                       alt={`第 ${paraNum} 段图片`}
                       referrerPolicy="no-referrer"
-                      className="w-full h-full object-contain"
+                      className="w-full h-full object-contain transition-transform duration-150 group-hover:scale-105"
                     />
-                  ) : (
+                    <span className="pointer-events-none absolute inset-0 bg-[#1C1917]/0 group-hover:bg-[#1C1917]/25 transition-colors flex items-center justify-center">
+                      <ZoomIn className="w-4 h-4 text-white opacity-0 group-hover:opacity-100 transition-opacity drop-shadow" />
+                    </span>
+                  </button>
+                ) : (
+                  <div className="w-24 h-20 rounded border border-[#D6CEBE] bg-[#F4F0E8] overflow-hidden flex items-center justify-center shrink-0">
                     <ImageIcon className="w-5 h-5 text-[#A8A29E]" />
-                  )}
-                </div>
-              )}
+                  </div>
+                ))}
               <div className="flex-1 w-full space-y-1">
                 <label className="block text-[11px] font-medium text-[#57534E]">
                   媒体地址 (MediaUrl)
@@ -643,18 +774,35 @@ export const StepPreviewReader: React.FC<StepPreviewReaderProps> = ({
       {/* Book JSON Overview Strip */}
       <div className="bg-[#FFFFFF] border border-[#E5DFD3] rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3.5 min-w-0">
-          <div className="w-9 h-12 rounded border border-[#D6CEBE] bg-[#F4F0E8] overflow-hidden flex items-center justify-center shrink-0">
-            {targetJson.Cover ? (
+          {targetJson.Cover ? (
+            <button
+              type="button"
+              onClick={() =>
+                openImage({
+                  src: targetJson.Cover,
+                  title: '书籍封面 (Cover)',
+                  subtitle: targetJson.TitleCN || targetJson.TitleEN || undefined,
+                })
+              }
+              title="点击查看大图"
+              aria-label="点击放大查看书籍封面"
+              className="group relative w-9 h-12 rounded border border-[#D6CEBE] bg-[#F4F0E8] overflow-hidden flex items-center justify-center shrink-0 cursor-zoom-in focus:outline-none focus-visible:ring-2 focus-visible:ring-[#1E3A8A]"
+            >
               <img
                 src={targetJson.Cover}
                 alt={targetJson.TitleCN || targetJson.TitleEN || '书籍封面'}
                 referrerPolicy="no-referrer"
-                className="w-full h-full object-cover"
+                className="w-full h-full object-cover transition-transform duration-150 group-hover:scale-105"
               />
-            ) : (
+              <span className="pointer-events-none absolute inset-0 bg-[#1C1917]/0 group-hover:bg-[#1C1917]/30 transition-colors flex items-center justify-center">
+                <ZoomIn className="w-3.5 h-3.5 text-white opacity-0 group-hover:opacity-100 transition-opacity drop-shadow" />
+              </span>
+            </button>
+          ) : (
+            <div className="w-9 h-12 rounded border border-[#D6CEBE] bg-[#F4F0E8] overflow-hidden flex items-center justify-center shrink-0">
               <BookOpen className="w-4 h-4 text-[#A8A29E]" />
-            )}
-          </div>
+            </div>
+          )}
           <div className="min-w-0 space-y-0.5">
             <div className="text-sm font-semibold text-[#1C1917] truncate">
               {targetJson.TitleCN || targetJson.TitleEN || '未命名书籍'}
@@ -672,7 +820,7 @@ export const StepPreviewReader: React.FC<StepPreviewReaderProps> = ({
                   <span>难度 {targetJson.Level}</span>
                 </>
               )}
-              {targetJson.Lexile !== null && targetJson.Lexile !== undefined && (
+              {typeof targetJson.Lexile === 'number' && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono tabular-nums">蓝思 {targetJson.Lexile}</span>
@@ -917,23 +1065,52 @@ export const StepPreviewReader: React.FC<StepPreviewReaderProps> = ({
             <div className="px-5 py-3.5 border-b border-[#E5DFD3] bg-[#F4F0E8]/70 flex flex-wrap items-center justify-between gap-2 shrink-0">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <BookOpen className="w-4 h-4 text-[#1E3A8A] shrink-0" />
+                  {epubViewMode === 'source' ? (
+                    <Code2 className="w-4 h-4 text-[#1E3A8A] shrink-0" />
+                  ) : (
+                    <BookOpen className="w-4 h-4 text-[#1E3A8A] shrink-0" />
+                  )}
                   <h3 className="text-sm font-semibold text-[#1C1917]">
-                    原版 EPUB 源文件排版
+                    {epubViewMode === 'source' ? '原版 EPUB 章节源码 (XHTML)' : '原版 EPUB 源文件排版'}
                   </h3>
                 </div>
                 <p className="text-[11px] font-mono text-[#78716C] truncate mt-0.5">
                   {activeSourceHref
-                    ? `${activeSourceHref} · 保留原书 CSS / 字体 / 图片`
+                    ? epubViewMode === 'source'
+                      ? `${activeSourceHref} · 原始压缩包内未修改 XHTML 源码`
+                      : `${activeSourceHref} · 保留原书 CSS / 字体 / 图片`
                     : '当前章节无原 EPUB 源文件关联'}
                 </p>
               </div>
-              <span className="text-[11px] text-[#57534E] whitespace-nowrap shrink-0">
-                只读对照（原二进制包直出）
-              </span>
+              <div className="flex items-center gap-1 p-0.5 bg-[#EBE6DF] rounded border border-[#D6CEBE] shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setEpubViewMode('rendered')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    epubViewMode === 'rendered'
+                      ? 'bg-white text-[#1C1917] shadow-xs'
+                      : 'text-[#57534E] hover:text-[#1C1917]'
+                  }`}
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  排版预览
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEpubViewMode('source')}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    epubViewMode === 'source'
+                      ? 'bg-white text-[#1E3A8A] shadow-xs'
+                      : 'text-[#57534E] hover:text-[#1C1917]'
+                  }`}
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  查看源码
+                </button>
+              </div>
             </div>
 
-            <div className="flex-1 bg-white relative overflow-hidden">
+            <div className="flex-1 bg-white relative overflow-hidden flex flex-col">
               {!epubBlob ? (
                 <div className="h-full flex flex-col items-center justify-center p-8 text-center space-y-2 text-[#57534E]">
                   <AlertCircle className="w-8 h-8 text-[#A8A29E]" />
@@ -965,11 +1142,148 @@ export const StepPreviewReader: React.FC<StepPreviewReaderProps> = ({
                   <p className="text-sm font-medium">原书页面渲染失败</p>
                   <p className="text-xs max-w-md">{epubRenderError}</p>
                 </div>
+              ) : epubViewMode === 'source' ? (
+                <div className="flex-1 min-h-0 flex flex-col bg-[#FBF9F5]">
+                  <div className="px-4 py-2 border-b border-[#E5DFD3] bg-[#F4F0E8]/60 flex flex-wrap items-center justify-between gap-2 shrink-0 text-xs">
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <div className="relative flex-1 max-w-[240px]">
+                        <Search className="w-3.5 h-3.5 text-[#78716C] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={sourceSearchQuery}
+                          onChange={(e) => setSourceSearchQuery(e.target.value)}
+                          placeholder="在源码中搜索标签或正文..."
+                          className="w-full pl-7 pr-7 py-1 text-xs bg-white border border-[#D6CEBE] rounded focus:outline-none focus:border-[#1E3A8A]"
+                        />
+                        {sourceSearchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => setSourceSearchQuery('')}
+                            aria-label="清空源码搜索"
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[#78716C] hover:text-[#1C1917]"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      {sourceSearchQuery.trim() && (
+                        <span className="font-mono tabular-nums text-[11px] text-[#57534E] whitespace-nowrap">
+                          匹配 {sourceMatchCount} 处
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2.5 shrink-0">
+                      <span className="font-mono tabular-nums text-[11px] text-[#57534E]">
+                        {epubSourceLines.length} 行 · {epubSourceByteKb} KB
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSourceWrapLines((prev) => !prev)}
+                        className={`px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
+                          sourceWrapLines
+                            ? 'text-[#1E3A8A] bg-[#1E3A8A]/8 border-[#1E3A8A]/35'
+                            : 'text-[#57534E] bg-white border-[#D6CEBE] hover:bg-[#F4F0E8]'
+                        }`}
+                      >
+                        {sourceWrapLines ? '自动换行：开' : '自动换行：关'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleCopyEpubSource}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#1C1917] bg-white border border-[#D6CEBE] rounded hover:bg-[#F4F0E8] whitespace-nowrap shrink-0"
+                      >
+                        {copiedSource ? (
+                          <>
+                            <Check className="w-3 h-3 text-[#15803D]" />
+                            已复制
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            复制源码
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex-1 min-h-0 overflow-auto p-3 font-mono text-[12px] leading-5 text-[#1C1917]">
+                    <table className="w-full border-collapse">
+                      <tbody>
+                        {epubSourceLines.map((line, idx) => {
+                          const hasMatch =
+                            sourceSearchQuery.trim().length > 0 &&
+                            line.toLowerCase().includes(sourceSearchQuery.trim().toLowerCase());
+                          return (
+                            <tr
+                              key={idx}
+                              className={hasMatch ? 'bg-[#FEF9C3]/55' : 'hover:bg-[#F4F0E8]/60'}
+                            >
+                              <td className="select-none pr-3 pl-1 text-right align-top text-[11px] text-[#A8A29E] tabular-nums w-10 border-r border-[#E5DFD3]/80">
+                                {idx + 1}
+                              </td>
+                              <td
+                                className={`pl-3 pr-2 align-top ${
+                                  sourceWrapLines
+                                    ? 'whitespace-pre-wrap break-all'
+                                    : 'whitespace-pre'
+                                }`}
+                              >
+                                {renderHighlightedSourceLine(line, sourceSearchQuery)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
               ) : (
                 <iframe
                   title={`原书排版对照：${activeItem.jsonChapter.Name}`}
                   sandbox="allow-same-origin"
                   srcDoc={epubChapterHtml}
+                  onLoad={(e) => {
+                    const doc = e.currentTarget.contentDocument;
+                    if (!doc) return;
+                    const rawElements = Array.from(doc.querySelectorAll('img, svg image'));
+                    const zoomTargets: { el: Element; item: LightboxImageItem }[] = [];
+                    rawElements.forEach((el) => {
+                      const isImg = el.tagName.toLowerCase() === 'img';
+                      const src = isImg
+                        ? (el as HTMLImageElement).currentSrc ||
+                          (el as HTMLImageElement).src ||
+                          el.getAttribute('src') ||
+                          ''
+                        : el.getAttribute('href') ||
+                          el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ||
+                          '';
+                      if (!src) return;
+                      const alt = isImg ? el.getAttribute('alt') || undefined : undefined;
+                      zoomTargets.push({
+                        el,
+                        item: {
+                          src,
+                          title: `原书插图 · ${activeItem.jsonChapter.Name} (#${zoomTargets.length + 1})`,
+                          subtitle: alt,
+                        },
+                      });
+                    });
+                    if (zoomTargets.length === 0) return;
+                    const galleryItems = zoomTargets.map((t) => t.item);
+                    zoomTargets.forEach(({ el }, idx) => {
+                      (el as HTMLElement).style.cursor = 'zoom-in';
+                      const existingTitle = el.getAttribute('title');
+                      el.setAttribute(
+                        'title',
+                        existingTitle ? `${existingTitle}（点击查看大图）` : '点击查看大图'
+                      );
+                      el.addEventListener('click', (evt) => {
+                        evt.preventDefault();
+                        evt.stopPropagation();
+                        openGallery(galleryItems, idx);
+                      });
+                    });
+                  }}
                   className="w-full h-full border-0 bg-white"
                 />
               )}
